@@ -196,7 +196,15 @@ def main(args):
         )
 
         function_tools.extend(php_tool_descriptions)
-
+    if args.pws_module:
+        # the skill needs read/search even if --php-tools was not given
+        if not args.php_tools:
+            function_tools.extend(php_tool_descriptions)
+        developer_instructions.append(
+            (Path(__file__).parent 
+            / "tools" 
+            / "pws_module.md").read_text(encoding="utf-8")
+        )
     # Apply patch tool
     if args.apply_patch:
         apply_patch_instructions = (
@@ -525,8 +533,14 @@ if __name__ == "__main__":
 
     parser.add_argument(
         "--php-root",
-        default="D:\inAndin\PDP",
+        default="D:/NPS_backup_20261029/Test",
         help="Root directory of the PHP project",
+    )
+    parser.add_argument(
+        "--pws-module",
+        action="store_true",
+        help="Enable the Production Worksheet (PWS) module skill "
+             "(loads tools/pws_module.md and the read/search_files tools)",
     )
     args = parser.parse_args()
 
