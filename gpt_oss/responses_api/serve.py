@@ -8,18 +8,29 @@ from openai_harmony import (
     load_harmony_encoding,
 )
 
+from gpt_oss.responses_api.inference.llama_client import LlamaCppClient
+
 from .api_server import create_api_server
+
+def create_agent_app():
+    encoding = load_harmony_encoding(
+        HarmonyEncodingName.HARMONY_GPT_OSS
+    )
+
+    llama_client = LlamaCppClient(
+        server_url="http://127.0.0.1:9931"
+    )
+
+    app = create_api_server(
+        infer_next_token=llama_client.infer_next_token,
+        encoding=encoding,
+    )
+
+    app.state.llama_client = llama_client
+    return app
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Responses API server")
-    parser.add_argument(
-        "--checkpoint",
-        metavar="FILE",
-        type=str,
-        help="Path to the SafeTensors checkpoint",
-        default="~/model",
-        required=False,
-    )
     parser.add_argument(
         "--port",
         metavar="PORT",
@@ -27,32 +38,9 @@ if __name__ == "__main__":
         default=8000,
         help="Port to run the server on",
     )
-    parser.add_argument(
-        "--inference-backend",
-        metavar="BACKEND",
-        type=str,
-        help="Inference backend to use",
-        # default to metal on macOS, triton on other platforms
-        default="metal" if __import__("platform").system() == "Darwin" else "triton",
-    )
+
     args = parser.parse_args()
 
-    if args.inference_backend == "triton":
-        from .inference.triton import setup_model
-    elif args.inference_backend == "stub":
-        from .inference.stub import setup_model
-    elif args.inference_backend == "metal":
-        from .inference.metal import setup_model
-    elif args.inference_backend == "ollama":
-        from .inference.ollama import setup_model
-    elif args.inference_backend == "vllm":
-        from .inference.vllm import setup_model
-    elif args.inference_backend == "transformers":
-        from .inference.transformers import setup_model
-    else:
-        raise ValueError(f"Invalid inference backend: {args.inference_backend}")
 
-    encoding = load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
-
-    infer_next_token = setup_model(args.checkpoint)
-    uvicorn.run(create_api_server(infer_next_token, encoding), port=args.port)
+    app = create_agent_app()
+    uvicorn.run(app, port=args.port)

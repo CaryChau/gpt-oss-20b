@@ -1,7 +1,7 @@
 import os
 import datetime
 import uuid
-from typing import Callable, Literal, Optional, Union
+from typing import Awaitable, Callable, Literal, Optional, Union
 
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -21,6 +21,7 @@ from openai_harmony import (
     ToolDescription,
 )
 
+from gpt_oss.responses_api.inference import llama_client
 from gpt_oss.tools.python_docker.docker_tool import PythonTool
 from gpt_oss.tools.simple_browser import SimpleBrowserTool
 from gpt_oss.tools.simple_browser.backend import YouComBackend, ExaBackend
@@ -98,7 +99,8 @@ def is_not_builtin_tool(
 
 
 def create_api_server(
-    infer_next_token: Callable[[list[int], float], int], encoding: HarmonyEncoding
+    infer_next_token: Callable[..., Awaitable[int]],
+    encoding: HarmonyEncoding,
 ) -> FastAPI:
     app = FastAPI()
 
@@ -405,7 +407,9 @@ def create_api_server(
             browser_tool: Optional[SimpleBrowserTool] = None,
             python_tool: Optional[PythonTool] = None,
             functions_python_as_builtin: bool = False,
+            slot_id: int = 0,
         ):
+            self.slot_id = slot_id
             self.initial_tokens = initial_tokens
             self.tokens = initial_tokens.copy()
             self.output_tokens = []
@@ -540,10 +544,11 @@ def create_api_server(
                 if self.request is not None and await self.request.is_disconnected():
                     print("Client disconnected, stopping token generation.")
                     break
-                next_tok = infer_next_token(
+                next_tok = await infer_next_token(
                     self.tokens,
                     temperature=self.temperature,
                     new_request=self.new_request,
+                    slot_id=self.slot_id,
                 )
                 self.new_request = False
                 self.tokens.append(next_tok)
@@ -1348,5 +1353,5 @@ def create_api_server(
                 last_event = event
 
             return last_event.response
-
+    app.state.run_agent_response = generate
     return app
