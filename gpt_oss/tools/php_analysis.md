@@ -64,6 +64,20 @@ Tool rules:
   an ERROR, do not guess. Retry with a better pattern or
   path, or report the limitation in notes.
 
+
+## pdf_ingest / pdf_search / pdf_read / pdf_list
+PDF documents (specs, manuals, report layouts) are not read
+with `read`.
+- pdf_list: check what is already indexed.
+- pdf_ingest: index a PDF once. Skip if pdf_list shows it.
+- pdf_search: semantic search across indexed PDFs. Output is
+  `path:p<page> [score]` + passage. Scores below ~0.5 are weak.
+- pdf_read: read exact pages when a search hit needs more
+  context ("continue with start_page=N" if truncated).
+Cite PDF evidence as file:p<page>. Never answer from a PDF
+without a search or read result. If search returns nothing
+useful, say so in notes instead of guessing.
+
 # Procedure
 
 1. Call read on the target PHP file until it is fully read.
