@@ -1,0 +1,222 @@
+# agent_profiles.py - load prompt + tools per task, build the harmony developer message
+import importlib
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from openai_harmony import Author, DeveloperContent, Message, Role, ToolDescription
+
+PROMPT_DIR = Path(os.environ.get("AGENT_PROMPT_DIR", Path(__file__).parent))
+
+# ------------------------------------------------------------------ schema helpers
+def _s(desc):  return {"type": "string", "description": desc}
+def _i(desc):  return {"type": "integer", "description": desc}
+def _b(desc):  return {"type": "boolean", "description": desc}
+
+def _tool(name, desc, props=None, required=()):
+    return ToolDescription.new(
+        name, desc,
+        parameters={"type": "object", "properties": props or {}, "required": list(required)})
+
+
+# ------------------------------------------------------------------ profile
+@dataclass
+class Profile:
+    name: str
+    prompt_file: str
+    tools: list                      # list[ToolDescription]
+    handlers: dict                   # tool name -> callable(args: dict) -> str
+    setup: Callable = lambda args: None
+
+def profile_instructions(profiles: list[Profile]) -> list[str]:
+    out = []
+    for p in profiles:
+        f = PROMPT_DIR / p.prompt_file
+        if not f.is_file():
+            raise SystemExit(f"prompt file missing: {f}")
+        out.append(f.read_text(encoding="utf-8").strip())
+    return out
+
+
+def profile_tools(profiles: list[Profile]) -> list:
+    return [t for p in profiles for t in p.tools]
+
+
+def merge_tools(*groups) -> list:
+    """Flatten tool lists, keeping the first definition of each tool name."""
+    seen, out = set(), []
+    for g in groups:
+        for t in g:
+            name = getattr(t, "name", None)
+            if name is not None and name in seen:
+                continue
+            seen.add(name)
+            out.append(t)
+    return out
+
+def compact_tool_output(tool_name: str, text: str, max_lines: int = 12) -> str:
+    """Terminal display only. The model still receives the full text."""
+    if not tool_name.startswith("rewrite_"):
+        return text
+    # drop the next file's source and schema, keep "checked off ..." / "NEXT FILE ..." / ROUTE lines
+    head = text.split("\n## Source", 1)[0]
+    lines = [l for l in head.splitlines() if l.strip()]
+    if len(lines) > max_lines:
+        lines = lines[:max_lines] + [f"[... {len(lines) - max_lines} more lines]"]
+    return "\n".join(lines)
+
+def _php_profile() -> Profile:
+    from . import php_files                 # lazy: only imported when the profile is used
+
+    tools = [
+        _tool("read",
+              "Read a text file under the PHP project root. Returns numbered lines. "
+              "Maximum 300 lines per call. Use start_line to continue reading.",
+              {"path": _s("Path relative to project root, e.g. pro/prod_mas.php"),
+               "start_line": _i("First line to read, starting at 1."),
+               "end_line": _i("Optional last line to read.")},
+              ["path"]),
+        _tool("search_files",
+              "Case-insensitive regex search across MANY project files, optionally narrowed by a rough "
+              "folder/file path. Returns file:line: text. With an empty pattern it only lists matching "
+              "file paths. Use to find parent pages, callers, links, definitions.",
+              {"pattern": _s(r"Regular expression, e.g. prod_mas\.php. May be empty."),
+               "path": _s("Rough location, e.g. controller/report/metalneed or edit_revision.php. "
+                          "Partial folder names are accepted."),
+               "glob": _s("File glob, default **/*.php")}),
+        _tool("search_keyword",
+              "Case-insensitive regex search inside ONE file. Returns file:line: text "
+              "(context lines use '-'). Use to verify a link, variable, constant or SQL fragment "
+              "without re-reading the whole file.",
+              {"pattern": _s(r"Regular expression, e.g. SUM\(`daii_qty`\)"),
+               "file": _s("Path relative to project root; a bare filename works if unambiguous."),
+               "context": _i("Surrounding lines to show with each hit, 0-10.")},
+              ["pattern", "file"]),
+    ]
+    handlers = {
+        "read": lambda a: php_files.read(a["path"], a.get("start_line", 1), a.get("end_line")),
+        "search_files": lambda a: php_files.search_files(
+            a.get("pattern", ""), a.get("glob", "**/*.php"), a.get("path", "")),
+        "search_keyword": lambda a: php_files.search_keyword(
+            a["pattern"], a["file"], a.get("context", 0)),
+    }
+    return Profile("php", "php_analyze.md", tools, handlers,
+                   setup=lambda args: php_files.set_root(args.php_root))
+
+
+def _pdf_profile() -> Profile:
+    from . import pdf_rag_tool as pdf
+
+    tools = [
+        _tool("pdf_list", "List PDFs that are already indexed."),
+        _tool("pdf_ingest",
+              "Extract, chunk, embed and store a PDF so pdf_search can find it later. "
+              "Skip if pdf_list already shows it.",
+              {"file": _s("PDF path relative to project root; rough path or bare filename works."),
+               "force": _b("Re-index even if the file is unchanged.")},
+              ["file"]),
+        _tool("pdf_search",
+              "Semantic search across indexed PDFs. Returns path:p<page> [score] and the passage.",
+              {"query": _s("Natural-language question or keywords."),
+               "top_k": _i("Passages to return, 1-20, default 5."),
+               "file": _s("Optional path fragment to restrict to some PDFs.")},
+              ["query"]),
+        _tool("pdf_read",
+              "Read the raw text of a page range. If the output is cut, continue from the page it names.",
+              {"file": _s("PDF path."), "start_page": _i("First page, default 1."),
+               "end_page": _i("Last page, 0 = as many as fit.")},
+              ["file"]),
+        _tool("pdf_delete", "Remove a PDF's vectors from the index (the PDF file is untouched).",
+              {"file": _s("PDF path fragment.")}, ["file"]),
+    ]
+    def setup(args):
+        pdf.ROOT = Path(args.pdf_root).resolve()
+    return Profile("pdf", "pdf_qa.md", tools, pdf.PDF_TOOLS, setup)
+
+
+def _rewrite_profile() -> Profile:
+    from . import rewrite_loop_tool as rw
+
+    tools = [
+        _tool("rewrite_next",
+              "Return the next unchecked API file with its source, related MongoDB schema and the steps. "
+              "Normally only needed for the first file; rewrite_done returns the following ones."),
+        _tool("rewrite_save",
+              "Overwrite a checklist API file with its COMPLETE rewritten MySQL version.",
+              {"file": _s("Path exactly as given by rewrite_next."),
+               "content": _s("The complete rewritten file. No '...' placeholders.")},
+              ["file", "content"]),
+        _tool("rewrite_write_types",
+              "Create types/<name>.ts (or .js) exporting types/interfaces for MySQL rows and payloads.",
+              {"name": _s("File name without extension or folder, e.g. invoice."),
+               "content": _s("File content; must contain an export."),
+               "overwrite": _b("Replace an existing type file (keep all existing exports).")},
+              ["name", "content"]),
+        _tool("rewrite_append_sql",
+              "Append CREATE TABLE / CREATE INDEX statements to mysql.sql. Existing tables are skipped.",
+              {"sql": _s("One or more CREATE TABLE / CREATE INDEX statements.")}, ["sql"]),
+        _tool("rewrite_done",
+              "Verify the saved file, tick it in the checklist and return the NEXT file.",
+              {"file": _s("The file that was just rewritten.")}, ["file"]),
+        _tool("rewrite_schema",
+              "List the MongoDB schema folder, or read one schema file.",
+              {"file": _s("Optional schema file path.")}),
+        _tool("rewrite_status", "Show progress and tables created so far."),
+    ]
+    def setup(args):
+        os.environ["REWRITE_ROOT"] = str(Path(args.rewrite_root).resolve())
+    return Profile("rewrite", "rewrite_loop.md", tools, rw.REWRITE_TOOLS, setup)
+
+
+PROFILES = {"php": _php_profile, "pdf": _pdf_profile, "rewrite": _rewrite_profile}
+
+
+# ------------------------------------------------------------------ loading
+def load_profiles(names, args) -> list[Profile]:
+    out = []
+    for n in names:
+        if n not in PROFILES:
+            raise SystemExit(f"unknown profile '{n}'. Available: {', '.join(PROFILES)}")
+        p = PROFILES[n]()
+        p.setup(args)
+        out.append(p)
+    return out
+
+
+def build_developer_message(profiles: list[Profile], extra_instructions: str = "") -> Message:
+    parts = []
+    for p in profiles:
+        f = PROMPT_DIR / p.prompt_file
+        if not f.is_file():
+            raise SystemExit(f"prompt file missing: {f}")
+        parts.append(f.read_text(encoding="utf-8").strip())
+    if extra_instructions:
+        parts.append(extra_instructions.strip())
+
+    dev = (DeveloperContent.new()
+           .with_instructions("\n\n---\n\n".join(parts))
+           .with_function_tools([t for p in profiles for t in p.tools]))
+    return Message.from_role_and_content(Role.DEVELOPER, dev)
+
+
+# ------------------------------------------------------------------ tool execution
+def run_tool(profiles: list[Profile], call: Message) -> Message:
+    """Take an assistant message addressed to functions.<name>; return the tool reply message."""
+    name = (call.recipient or "").split(".", 1)[-1]
+    handlers = {k: v for p in profiles for k, v in p.handlers.items()}
+    try:
+        if name not in handlers:
+            result = f"ERROR: unknown tool '{name}'. Available: {', '.join(sorted(handlers))}"
+        else:
+            result = str(handlers[name](json.loads(call.content[0].text or "{}")))
+    except json.JSONDecodeError as e:
+        result = f"ERROR: arguments are not valid JSON: {e}"
+    except KeyError as e:
+        result = f"ERROR: missing required argument {e}"
+    except Exception as e:
+        result = f"ERROR: {e}"
+    return (Message.from_author_and_content(Author.new(Role.TOOL, f"functions.{name}"), result)
+            .with_recipient("assistant")
+            .with_channel("commentary"))

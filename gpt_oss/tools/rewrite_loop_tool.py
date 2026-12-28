@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""
+rewrite_loop_tool.py - drive a local LLM through a MongoDB -> MySQL API rewrite,
+one file at a time. State lives in the project root:
+
+  rewrite_checklist.md   - "- [ ] path" / "- [x] path", one line per api file
+  .rewrite_config.json   - language, folders, alias
+  .rewrite_state.json    - per-file progress (saved / types / tables)
+  .rewrite_backup/       - original copy of every file before it is overwritten
+  types/                 - generated type/interface files
+  mysql.sql              - appended CREATE TABLE statements
+
+Setup (human, once):
+  python rewrite_loop_tool.py init --language js --root D:\\inandin\admin_echargelink \\
+         --api src/app/api --schema src/models
+Then the LLM calls the tools below (also usable as CLI: status / next).
+Root is found via env REWRITE_ROOT or by searching upward from the cwd.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+CONFIG_NAME, CHECKLIST_NAME = ".rewrite_config.json", "rewrite_checklist.md"
+STATE_NAME, BACKUP_DIR, SQL_NAME, TYPES_DIR = ".rewrite_state.json", ".rewrite_backup", "mysql.sql", "types"
+
+CODE_EXT = {"ts": (".ts", ".tsx"), "js": (".js", ".jsx", ".mjs")}
+SCHEMA_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".json")
+SKIP_DIRS = {"node_modules", ".git", ".next", "dist", "build", BACKUP_DIR}
+SCHEMA_MAX_CHARS, SOURCE_WARN_CHARS, MAX_SCHEMA_FILES = 6000, 30000, 5
+
+MONGO_RX = re.compile(
+    r"mongoose|mongodb|MongoClient|clientPromise|dbConnect|connectDB|connectToDatabase"
+    r"|ObjectId|new\s+Schema\b|@/models/", re.I)
+DB_IMPORT_RX = re.compile(r"""(from\s+['"]@/lib/db['"]|require\(\s*['"]@/lib/db['"]\s*\))""")
+CHECK_RX = re.compile(r"^- \[( |x)\] (.+?)(?:\s+\|\s+(.*))?$")
+TABLE_RX = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"]?(\w+)[`\"]?", re.I)
+INDEX_RX = re.compile(r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+[`\"]?(\w+)[`\"]?", re.I)
+ALLOWED_SQL_RX = re.compile(r"^CREATE\s+(TABLE|(UNIQUE\s+)?INDEX)\b", re.I)
+
+
+# ------------------------------------------------------------------ plumbing
+def _find_root():
+    env = os.environ.get("REWRITE_ROOT")
+    if env:
+        return Path(env).resolve()
+    here = Path.cwd().resolve()
+    for d in [here, *here.parents]:
+        if (d / CONFIG_NAME).is_file():
+            return d
+    return None
+
+
+def _load():
+    """-> (root, cfg) or (None, None)."""
+    root = _find_root()
+    if root and (root / CONFIG_NAME).is_file():
+        return root, json.loads((root / CONFIG_NAME).read_text(encoding="utf-8"))
+    return None, None
+
+
+NOT_INIT = ("ERROR: not initialised. Ask the user for language (ts/js), project root, "
+            "api folder and schema folder, then call rewrite_init.")
+
+
+def _inside(root: Path, p: Path) -> bool:
+    p = p.resolve()
+    return p == root or root in p.parents
+
+
+def _rel(root: Path, p: Path) -> str:
+    return p.resolve().relative_to(root).as_posix()
+
+
+def _strip_comments(code: str) -> str:
+    code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+    return re.sub(r"(^|[^:])//.*", r"\1", code)
+
+def _read_meta(root):
+    f = root / CHECKLIST_NAME
+    meta = {}
+    if f.is_file():
+        for line in f.read_text(encoding="utf-8").splitlines():
+            m = CHECK_RX.match(line)
+            if m and m.group(3):
+                meta[m.group(2).split(" | ")[0].strip()] = m.group(3)
+    return meta
+
+def _write_checklist(root, items):
+    meta = _read_meta(root)
+    head = ("# MongoDB -> MySQL rewrite checklist\n\n"
+            "Format: path | route | methods | mongo flag\n"
+            "Managed by build_checklist.py / rewrite_loop_tool.py. Do not edit by hand.\n\n")
+    body = "\n".join(f"- [{'x' if d else ' '}] {p}" + (f" | {meta[p]}" if p in meta else "")
+                     for d, p in items)
+    (root / CHECKLIST_NAME).write_text(head + body + "\n", encoding="utf-8")
+
+def _read_checklist(root):
+    f = root / CHECKLIST_NAME
+    if not f.is_file():
+        return []
+    items = []
+    for line in f.read_text(encoding="utf-8").splitlines():
+        m = CHECK_RX.match(line)
+        if m:
+            path = m.group(2).split(" | ")[0].strip()
+            items.append((m.group(1) == "x", path))
+    return items
+
+def _state(root):
+    f = root / STATE_NAME
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(root, st):
+    (root / STATE_NAME).write_text(json.dumps(st, indent=2), encoding="utf-8")
+
+
+def _existing_tables(root):
+    f = root / SQL_NAME
+    return sorted(set(TABLE_RX.findall(f.read_text(encoding="utf-8")))) if f.is_file() else []
+
+
+def _find_db_helper(root, cfg):
+    for base in ("src/lib", "lib", "app/lib", "src/app/lib"):
+        for ext in CODE_EXT[cfg["language"]]:
+            p = root / base / f"db{ext}"
+            if p.is_file():
+                return _rel(root, p)
+    return None
+
+
+# ------------------------------------------------------------------ init
+def rewrite_init(language, project_root, api_dir, schema_dir,
+                 types_alias="@/types", include_all=False):
+    """Create config + checklist. Safe to re-run: ticked items stay ticked."""
+    language = (language or "").lower().strip()
+    if language not in CODE_EXT:
+        return "ERROR: language must be 'ts' or 'js'"
+    root = Path(project_root).expanduser().resolve()
+    if not root.is_dir():
+        return f"ERROR: project root is not a directory: {project_root}"
+
+    def sub(p):
+        q = Path(p)
+        return (q if q.is_absolute() else root / q).resolve()
+
+    api, schema = sub(api_dir), sub(schema_dir)
+    for label, p in (("api_dir", api), ("schema_dir", schema)):
+        if not p.is_dir():
+            return f"ERROR: {label} does not exist: {p}"
+        if not _inside(root, p):
+            return f"ERROR: {label} must be inside the project root"
+
+    cfg = {"language": language, "api_dir": _rel(root, api), "schema_dir": _rel(root, schema),
+           "types_alias": types_alias.rstrip("/")}
+    (root / CONFIG_NAME).write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    (root / TYPES_DIR).mkdir(exist_ok=True)
+    if not (root / SQL_NAME).exists():
+        (root / SQL_NAME).write_text("-- MySQL schema generated from the MongoDB rewrite\n", encoding="utf-8")
+
+    old = {p: d for d, p in _read_checklist(root)}
+    exts, found, skipped = CODE_EXT[language], [], 0
+    for dp, dn, fn in os.walk(api):
+        dn[:] = sorted(d for d in dn if d not in SKIP_DIRS)
+        for f in sorted(fn):
+            if not f.endswith(exts) or f.endswith(".d.ts") or ".test." in f or ".spec." in f:
+                continue
+            p = Path(dp) / f
+            text = p.read_text(encoding="utf-8", errors="replace")
+            if include_all or MONGO_RX.search(text) or _rel(root, p) in old:
+                found.append(_rel(root, p))
+            else:
+                skipped += 1
+    items = [(old.get(p, False), p) for p in found]
+    _write_checklist(root, items)
+
+    helper = _find_db_helper(root, cfg)
+    warn = "" if helper else ("\nWARNING: no lib/db.(ts|js) found. The rewritten files import "
+                              "'@/lib/db', so create it before testing.")
+    return (f"initialised {root}\n  language={language} api={cfg['api_dir']} schema={cfg['schema_dir']}\n"
+            f"  checklist: {len(items)} files ({sum(d for d, _ in items)} already done), "
+            f"{skipped} skipped (no MongoDB usage; use include_all to force){warn}")
+
+
+# ------------------------------------------------------------------ next / status
+def _related_schema(root, cfg, source):
+    out = []
+    for dp, dn, fn in os.walk(root / cfg["schema_dir"]):
+        dn[:] = sorted(d for d in dn if d not in SKIP_DIRS)
+        for f in sorted(fn):
+            if not f.endswith(SCHEMA_EXT):
+                continue
+            stem = Path(f).stem
+            if len(stem) > 2 and re.search(rf"\b{re.escape(stem)}\b", source, re.I):
+                out.append(Path(dp) / f)
+    return out[:MAX_SCHEMA_FILES]
+
+
+def _fence(code, lang):
+    return f"```{lang}\n{code}\n```"
+
+
+def rewrite_next():
+    """Return the next unchecked api file with everything needed to rewrite it."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    items = _read_checklist(root)
+    todo = [p for d, p in items if not d]
+    if not todo:
+        return (f"ALL DONE: {len(items)}/{len(items)} files rewritten. "
+                f"Final step: tell the user to review {SQL_NAME} and the {TYPES_DIR}/ folder.")
+
+    rel = todo[0]
+    src_path = root / rel
+    if not src_path.is_file():
+        return f"ERROR: checklist file is missing on disk: {rel}"
+    source = src_path.read_text(encoding="utf-8", errors="replace")
+    route = _read_meta(root).get(rel, "")
+    st = _state(root)
+    st["current"] = rel
+    _save_state(root, st)
+
+    lang = cfg["language"]
+    alias = cfg["types_alias"]
+    ext = CODE_EXT[lang][0]
+    helper = _find_db_helper(root, cfg)
+
+    schema_blocks = []
+    for p in _related_schema(root, cfg, source):
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        cut = "\n[truncated, use rewrite_schema to read the rest]" if len(txt) > SCHEMA_MAX_CHARS else ""
+        schema_blocks.append(f"### {_rel(root, p)}\n{_fence(txt[:SCHEMA_MAX_CHARS] + cut, p.suffix.lstrip('.'))}")
+    types_files = sorted(p.name for p in (root / TYPES_DIR).glob("*") if p.is_file())
+    tables = _existing_tables(root)
+
+    if lang == "ts":
+        type_rule = (f'3. Import the types you need: `import type {{ X }} from "{alias}/<file_name>"`. '
+                     f"Reuse existing files in {TYPES_DIR}/ when the entity already has one; "
+                     f"otherwise create it with rewrite_write_types (file {TYPES_DIR}/<file_name>.ts, "
+                     "export interface/type for every table row and input payload).")
+    else:
+        type_rule = (f'3. JavaScript has no type imports. Use JSDoc: `/** @typedef {{import("{alias}/<file_name>").X}} X */`. '
+                     f"Reuse existing files in {TYPES_DIR}/ when the entity already has one; otherwise create "
+                     f"{TYPES_DIR}/<file_name>.js with rewrite_write_types (JSDoc @typedef per row/payload, end with `export {{}};`).")
+
+    return f"""NEXT FILE ({len(items) - len(todo) + 1}/{len(items)}): {rel}
+{"ROUTE: " + route if route else ""}
+{"WARNING: file is large (" + str(len(source)) + " chars). Rewrite it completely, do not abbreviate." if len(source) > SOURCE_WARN_CHARS else ""}
+## Source
+{_fence(source, lang)}
+
+## Related MongoDB schema (field types)
+{chr(10).join(schema_blocks) if schema_blocks else "(none matched by name; call rewrite_schema to browse " + cfg["schema_dir"] + ")"}
+
+## Context
+- DB helper: {helper or "NOT FOUND"} (read it first to learn its exports: query/execute/pool)
+- Existing type files in {TYPES_DIR}/: {", ".join(types_files) or "none"}
+- Tables already in {SQL_NAME}: {", ".join(tables) or "none"}
+
+## Do these steps in order
+1. Remove every MongoDB/mongoose caller (imports, connect calls, models, ObjectId).
+2. Add `import db from "@/lib/db"`.
+{type_rule}
+4. Rewrite each data query as MySQL with parameterised `?` placeholders (never string concatenation).
+   Keep the HTTP response shape unchanged (alias columns, e.g. `id AS _id`, if clients expect old names).
+5. Call rewrite_save(file="{rel}", content=<the COMPLETE rewritten file>).
+6. Call rewrite_append_sql with CREATE TABLE for every table this file uses that is not in the list above.
+   Mapping: _id -> `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY; String -> VARCHAR(255)/TEXT;
+   Number -> INT/BIGINT/DECIMAL(18,2); Boolean -> TINYINT(1); Date -> DATETIME;
+   ObjectId ref -> BIGINT UNSIGNED; Array/Mixed/nested object -> JSON; enum -> ENUM or VARCHAR;
+   timestamps -> created_at/updated_at; ENGINE=InnoDB DEFAULT CHARSET=utf8mb4; snake_case table names.
+7. Call rewrite_done(file="{rel}"). It verifies the file and returns the NEXT file. Repeat from step 1.
+"""
+
+
+def rewrite_status():
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    items = _read_checklist(root)
+    done = sum(d for d, _ in items)
+    left = [p for d, p in items if not d]
+    return (f"{done}/{len(items)} done. Next: {left[0] if left else 'none'}\n"
+            f"tables in {SQL_NAME}: {', '.join(_existing_tables(root)) or 'none'}")
+
+
+def rewrite_schema(file=""):
+    """List the schema folder, or read one schema file."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    base = root / cfg["schema_dir"]
+    if not file:
+        names = [_rel(root, Path(dp) / f) for dp, dn, fn in os.walk(base)
+                 for f in sorted(fn) if f.endswith(SCHEMA_EXT)]
+        return "\n".join(names) or "schema folder is empty"
+    p = (root / file) if (root / file).is_file() else (base / file)
+    if not p.is_file() or not _inside(base, p):
+        return f"ERROR: not a file inside the schema folder: {file}"
+    return p.read_text(encoding="utf-8", errors="replace")[:20000]
+
+
+# ------------------------------------------------------------------ write tools
+def rewrite_save(file, content):
+    """Overwrite a checklist api file with its rewritten version (original is backed up once)."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    rel = "/".join(re.split(r"[\\/]+", file.strip()))
+    if rel not in {p for _, p in _read_checklist(root)}:
+        return f"ERROR: {rel} is not in the checklist. Use the path given by rewrite_next."
+    target = (root / rel).resolve()
+    if not _inside(root, target):
+        return "ERROR: path escapes the project root"
+    if not content or len(content.strip()) < 20:
+        return "ERROR: content is empty"
+    if "..." in content and re.search(r"//\s*\.\.\.|/\*\s*\.\.\.", content):
+        return "ERROR: content contains a '...' placeholder. Send the COMPLETE file."
+
+    backup = root / BACKUP_DIR / rel
+    if not backup.exists() and target.is_file():
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        backup.write_bytes(target.read_bytes())
+    target.write_text(content, encoding="utf-8", newline="\n")
+
+    st = _state(root)
+    st.setdefault(rel, {})["saved"] = True
+    _save_state(root, st)
+
+    warn = []
+    if MONGO_RX.search(_strip_comments(content)):
+        warn.append("MongoDB references are still present")
+    if not DB_IMPORT_RX.search(content):
+        warn.append('missing `import db from "@/lib/db"`')
+    return f"saved {rel}" + (f"\nWARNING: {'; '.join(warn)}. Fix and save again before rewrite_done." if warn else "")
+
+
+def rewrite_write_types(name, content, overwrite=False):
+    """Create types/<name>.ts (or .js) with exported types/interfaces."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    name = re.sub(r"\.(ts|js)$", "", (name or "").strip())
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        return "ERROR: name must be letters, digits, _ or - only (no path, no extension)"
+    if "export" not in (content or ""):
+        return "ERROR: content must export at least one type/interface"
+    target = root / TYPES_DIR / f"{name}{CODE_EXT[cfg['language']][0].replace('x', '')}"
+    if target.exists() and not overwrite:
+        return (f"ERROR: {_rel(root, target)} already exists. Import it instead, "
+                "or pass overwrite=true to replace it (keep every existing export).")
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(content, encoding="utf-8", newline="\n")
+    st = _state(root)
+    cur = st.get("current")
+    if cur:
+        st.setdefault(cur, {}).setdefault("types", []).append(target.name)
+        _save_state(root, st)
+    return f"wrote {_rel(root, target)}  (import path: {cfg['types_alias']}/{name})"
+
+
+def rewrite_append_sql(sql):
+    """Append CREATE TABLE / CREATE INDEX statements to mysql.sql, skipping ones that already exist."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    clean = re.sub(r"^\s*--.*$", "", sql or "", flags=re.M)
+    stmts = [s.strip() for s in clean.split(";") if s.strip()]
+    if not stmts:
+        return "ERROR: no SQL statements found"
+
+    sql_file = root / SQL_NAME
+    existing = sql_file.read_text(encoding="utf-8") if sql_file.is_file() else ""
+    have_t = {t.lower() for t in TABLE_RX.findall(existing)}
+    have_i = {i.lower() for i in INDEX_RX.findall(existing)}
+    cur = _state(root).get("current", "unknown")
+
+    added, skipped, out = [], [], []
+    for s in stmts:
+        if not ALLOWED_SQL_RX.match(s):
+            return f"ERROR: only CREATE TABLE / CREATE INDEX are allowed. Rejected: {s[:60]}"
+        mt, mi = TABLE_RX.match(s), INDEX_RX.match(s)
+        name = (mt or mi).group(1).lower() if (mt or mi) else None
+        if name is None:
+            return f"ERROR: cannot read the name from: {s[:60]}"
+        seen = have_t if mt else have_i
+        if name in seen:
+            skipped.append(name)
+            continue
+        seen.add(name)
+        added.append(name)
+        out.append(s + ";")
+
+    if out:
+        with open(sql_file, "a", encoding="utf-8", newline="\n") as f:
+            f.write(f"\n-- from {cur}\n" + "\n\n".join(out) + "\n")
+        st = _state(root)
+        st.setdefault(cur, {}).setdefault("tables", []).extend(added)
+        _save_state(root, st)
+    return (f"added: {', '.join(added) or 'none'}" +
+            (f"\nalready existed, skipped: {', '.join(skipped)}" if skipped else ""))
+
+
+def rewrite_done(file):
+    """Verify the rewritten file, tick it in the checklist and return the next file."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    rel = "/".join(re.split(r"[\\/]+", file.strip()))
+    items = _read_checklist(root)
+    if rel not in {p for _, p in items}:
+        return f"ERROR: {rel} is not in the checklist"
+    if not _state(root).get(rel, {}).get("saved"):
+        return f"ERROR: {rel} has not been saved with rewrite_save yet"
+
+    code = (root / rel).read_text(encoding="utf-8", errors="replace")
+    problems = []
+    if MONGO_RX.search(_strip_comments(code)):
+        problems.append("MongoDB references remain (imports, ObjectId, models or connect helpers)")
+    if not DB_IMPORT_RX.search(code):
+        problems.append('missing `import db from "@/lib/db"`')
+    if problems:
+        return f"NOT DONE: {rel}\n- " + "\n- ".join(problems) + "\nFix, rewrite_save again, then call rewrite_done."
+
+    _write_checklist(root, [(d or p == rel, p) for d, p in items])
+    info = _state(root).get(rel, {})
+    note = ""
+    if not info.get("tables"):
+        note = "\n(note: no tables were appended for this file; fine if they were added by an earlier file)"
+    return f"checked off {rel}{note}\n\n" + rewrite_next()
+
+
+# ------------------------------------------------------------------ harmony dispatch
+# merge into the TOOLS dict used by handle_harmony():
+REWRITE_TOOLS = {
+    "rewrite_init": lambda a: rewrite_init(a["language"], a["project_root"], a["api_dir"], a["schema_dir"],
+                                           a.get("types_alias", "@/types"), a.get("include_all", False)),
+    "rewrite_next": lambda a: rewrite_next(),
+    "rewrite_status": lambda a: rewrite_status(),
+    "rewrite_schema": lambda a: rewrite_schema(a.get("file", "")),
+    "rewrite_save": lambda a: rewrite_save(a["file"], a["content"]),
+    "rewrite_write_types": lambda a: rewrite_write_types(a["name"], a["content"], a.get("overwrite", False)),
+    "rewrite_append_sql": lambda a: rewrite_append_sql(a["sql"]),
+    "rewrite_done": lambda a: rewrite_done(a["file"]),
+}
+
+
+# ------------------------------------------------------------------ CLI
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("init")
+    i.add_argument("--language", required=True, choices=["ts", "js"])
+    i.add_argument("--root", required=True)
+    i.add_argument("--api", required=True, help="e.g. src/app/api")
+    i.add_argument("--schema", required=True, help="folder with the MongoDB schemas/models")
+    i.add_argument("--types-alias", default="@/types")
+    i.add_argument("--include-all", action="store_true", help="list files even without MongoDB usage")
+    sub.add_parser("status")
+    sub.add_parser("next")
+    a = ap.parse_args()
+    if a.cmd == "init":
+        os.environ["REWRITE_ROOT"] = str(Path(a.root).resolve())
+        print(rewrite_init(a.language, a.root, a.api, a.schema, a.types_alias, a.include_all))
+    elif a.cmd == "status":
+        print(rewrite_status())
+    else:
+        print(rewrite_next())
+
+
+if __name__ == "__main__":
+    main()

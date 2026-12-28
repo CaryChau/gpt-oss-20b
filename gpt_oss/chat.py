@@ -42,6 +42,9 @@ from openai_harmony import (
     load_harmony_encoding,
 )
 
+from gpt_oss.tools.agent_profiles import (
+    load_profiles, run_tool, profile_instructions, profile_tools, merge_tools, compact_tool_output
+)
 
 REASONING_EFFORT = {
     "high": ReasoningEffort.HIGH,
@@ -172,50 +175,38 @@ def main(args):
     system_message = Message.from_role_and_content(Role.SYSTEM, system_message_content)
     messages = [system_message]
 
-    # ---------------------------------------------------------
-    # Developer instructions and function tools
-    # ---------------------------------------------------------
+    profile_names = list(args.profile or [])
+    if (args.php_tools or args.pws_module) and "php" not in profile_names:
+        profile_names.append("php")
 
+    profiles = load_profiles(profile_names, args) if profile_names else []
+
+    # ---------------------------------------------------------
+    # Developer instructions and function tools (ONE message)
+    # ---------------------------------------------------------
     developer_instructions = []
     function_tools = []
+    developer_message_content = None
 
-    # Custom developer message
     if args.developer_message:
         developer_instructions.append(args.developer_message)
 
-    # PHP analysis tools
-    if args.php_tools:
-        php_prompt_path = (
-            Path(__file__).parent
-            / "tools"
-            / "php_analysis.md"
-        )
+    # profile prompts + tools (php / pdf / rewrite)
+    developer_instructions += profile_instructions(profiles)
+    function_tools = merge_tools(function_tools, profile_tools(profiles))
 
-        developer_instructions.append(
-            php_prompt_path.read_text(encoding="utf-8")
-        )
-
-        function_tools.extend(php_tool_descriptions)
+    # prompt-only extra for the pws skill (tools come from the php profile)
     if args.pws_module:
-        # the skill needs read/search even if --php-tools was not given
-        if not args.php_tools:
-            function_tools.extend(php_tool_descriptions)
         developer_instructions.append(
-            (Path(__file__).parent 
-            / "tools" 
-            / "pws_module.md").read_text(encoding="utf-8")
+            (Path(__file__).parent / "tools" / "pws_module.md").read_text(encoding="utf-8")
         )
-    # Apply patch tool
+
+    # apply_patch (unchanged)
     if args.apply_patch:
-        apply_patch_instructions = (
-            Path(apply_patch.__file__).parent / "apply_patch.md"
-        )
-
         developer_instructions.append(
-            apply_patch_instructions.read_text(encoding="utf-8")
+            (Path(apply_patch.__file__).parent / "apply_patch.md").read_text(encoding="utf-8")
         )
-
-        function_tools.append(
+        function_tools = merge_tools(function_tools, [
             ToolDescription.new(
                 "apply_patch",
                 "Patch a file",
@@ -225,30 +216,17 @@ def main(args):
                     "default": "*** Begin Patch\n*** End Patch\n",
                 },
             )
-        )
+        ])
 
-    # Create a single developer message
-    if developer_instructions:
-        developer_message_content = (
-            DeveloperContent.new()
-            .with_instructions(
-                "\n\n".join(developer_instructions)
-            )
+    # Create the single developer message
+    if developer_instructions or function_tools:
+        developer_message_content = DeveloperContent.new().with_instructions(
+            "\n\n".join(developer_instructions)
         )
-
         if function_tools:
-            developer_message_content = (
-                developer_message_content.with_function_tools(
-                    function_tools
-                )
-            )
+            developer_message_content = developer_message_content.with_function_tools(function_tools)
 
-        messages.append(
-            Message.from_role_and_content(
-                Role.DEVELOPER,
-                developer_message_content,
-            )
-        )
+        messages.append(Message.from_role_and_content(Role.DEVELOPER, developer_message_content))
 
     if args.raw:
         conversation = Conversation.from_messages(messages)
@@ -288,27 +266,31 @@ def main(args):
             messages.append(user_message)
         else:
             # Tool or function call
-            if last_message.recipient.startswith("browser."):
+            if last_message.channel == "commentary" and last_message.recipient and last_message.recipient.startswith("functions."):
+                tool_name = last_message.recipient.split(".", 1)[1]
+                result = [run_tool(profiles, last_message)]
+                messages += result
+            elif last_message.recipient.startswith("browser."):
                 assert args.browser, "Browser tool is not enabled"
                 tool_name = "Search"
-                async def run_tool():
+                async def run_browser_tool():
                     results = []
                     async for msg in browser_tool.process(last_message):
                         results.append(msg)
                     return results
 
-                result = asyncio.run(run_tool())
+                result = asyncio.run(run_browser_tool())
                 messages += result
             elif last_message.recipient.startswith("python"):
                 assert args.python, "Python tool is not enabled"
                 tool_name = "Python"
-                async def run_tool():
+                async def run_python_tool():
                     results = []
                     async for msg in python_tool.process(last_message):
                         results.append(msg)
                     return results
 
-                result = asyncio.run(run_tool())
+                result = asyncio.run(run_python_tool())
                 messages += result
             elif (
                 args.php_tools
@@ -401,7 +383,7 @@ def main(args):
                 if tool_name == "Search" and not args.show_browser_results:
                     print("[Search results fed to the model]")
                 else:
-                    print(result[0].content[0].text)
+                    print(compact_tool_output(tool_name, result[0].content[0].text))
 
         conversation = Conversation.from_messages(messages)
         tokens = encoding.render_conversation_for_completion(
@@ -542,6 +524,13 @@ if __name__ == "__main__":
         help="Enable the Production Worksheet (PWS) module skill "
              "(loads tools/pws_module.md and the read/search_files tools)",
     )
+
+    parser.add_argument("--profile", action="append", default=[],
+                help="php | pdf | rewrite (repeatable)")
+
+    parser.add_argument("--pdf-root")
+    parser.add_argument("--rewrite-root")
+
     args = parser.parse_args()
 
     if int(os.environ.get("WORLD_SIZE", 1)) == 1:
