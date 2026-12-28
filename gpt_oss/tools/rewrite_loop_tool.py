@@ -25,8 +25,8 @@ from pathlib import Path
 
 import shutil
 
-CHUNK_THRESHOLD = int(os.environ.get("REWRITE_CHUNK_THRESHOLD", 12000))  # chars
-PART_MAX = int(os.environ.get("REWRITE_PART_MAX", 7000))                 # chars per part
+CHUNK_THRESHOLD = int(os.environ.get("REWRITE_CHUNK_THRESHOLD", 8000))  # chars
+PART_MAX = int(os.environ.get("REWRITE_PART_MAX", 3500))                 # chars per part
 PARTS_DIR = ".rewrite_parts"
 
 CONFIG_NAME, CHECKLIST_NAME = ".rewrite_config.json", "rewrite_checklist.md"
@@ -289,18 +289,19 @@ def _chunk_prompt(root, cfg, rel, orig, header, route):
         txt = p.read_text(encoding="utf-8", errors="replace")
         schema.append(f"### {_rel(root, p)}\n{_fence(txt[:SCHEMA_MAX_CHARS], p.suffix.lstrip('.'))}")
     types_files = sorted(p.name for p in (root / TYPES_DIR).glob("*") if p.is_file())
-    first = ""
+    prev = ""
     if k > 1:
-        first = ("\n## Part 1 as already rewritten (imports and shared names; do NOT repeat them)\n"
-                 + _fence((_parts_dir(root, rel) / "1.part").read_text(encoding="utf-8")[:3000], lang))
-
+        tail = (_parts_dir(root, rel) / f"{k - 1}.part").read_text(encoding="utf-8").splitlines()[-15:]
+        prev = ("\n## End of the previous part, already rewritten (continue directly after it)\n"
+                + _fence("\n".join(tail), lang))
+    n_lines = parts[k - 1].count("\n") + 1
     return f"""{header}
 {"ROUTE: " + route if route else ""}
-LARGE FILE: it is rewritten in {total} parts. Parts done: {done}/{total}.
+Part {k} of {total}: a short section of about {n_lines} lines. Translate it mechanically.
 
 ## Part {k} of {total} - original source
 {_fence(parts[k - 1], lang)}
-{first}
+{first}{prev}
 ## Related MongoDB schema (field types)
 {chr(10).join(schema) if schema else "(none matched; call rewrite_schema)"}
 
@@ -318,9 +319,11 @@ LARGE FILE: it is rewritten in {total} parts. Parts done: {done}/{total}.
 3. Part 1 holds the imports: remove MongoDB imports, add `import db from "@/lib/db"` and the type imports.
    Later parts contain NO imports.
 4. Send the COMPLETE rewritten part, no "..." placeholders.
-5. Call rewrite_part(file="{rel}", part={k}, content=<rewritten part>).
-6. If this part uses a table that is not in {SQL_NAME}, call rewrite_append_sql. Use rewrite_write_types for new types.
+5. If this part uses a table that is not in {SQL_NAME}, FIRST call rewrite_append_sql. If it needs a new type, call
+   rewrite_write_types. Do this before step 6, because the next call replaces your context.
+6. Then call rewrite_part(file="{rel}", part={k}, content=<rewritten part>).
 7. After the last part the file is assembled and saved automatically. Do NOT call rewrite_save. Then call rewrite_done.
+8. Every turn ends with a tool call. Do not write an explanation.
 """
 
 

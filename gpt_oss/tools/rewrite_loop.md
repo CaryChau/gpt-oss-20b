@@ -21,3 +21,4 @@ Rules:
 - Never refuse and never stop because a file is big or complex.
   Rewrite the part you are given; every part is small.
 - If a part fails validation, fix it and send it again.
+- Each part is a short mechanical translation. Never answer with prose: every turn ends with a tool call.
