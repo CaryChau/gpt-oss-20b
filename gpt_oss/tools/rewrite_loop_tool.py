@@ -23,6 +23,12 @@ import re
 import sys
 from pathlib import Path
 
+import shutil
+
+CHUNK_THRESHOLD = int(os.environ.get("REWRITE_CHUNK_THRESHOLD", 12000))  # chars
+PART_MAX = int(os.environ.get("REWRITE_PART_MAX", 7000))                 # chars per part
+PARTS_DIR = ".rewrite_parts"
+
 CONFIG_NAME, CHECKLIST_NAME = ".rewrite_config.json", "rewrite_checklist.md"
 STATE_NAME, BACKUP_DIR, SQL_NAME, TYPES_DIR = ".rewrite_state.json", ".rewrite_backup", "mysql.sql", "types"
 
@@ -188,6 +194,173 @@ def rewrite_init(language, project_root, api_dir, schema_dir,
             f"{skipped} skipped (no MongoDB usage; use include_all to force){warn}")
 
 
+# ------------------------------------------------------------------ rewrite part
+# ------------------------------------------------------------------ chunking
+def _split_source(code):
+    """Split into parts <= PART_MAX chars. Cuts only at line ends outside strings/comments,
+    preferring top-level boundaries (bracket depth 0), then depth 1, then depth 2."""
+    cands, depth, state = [], 0, None        # cands: (offset after newline, depth)
+    i, n = 0, len(code)
+    while i < n:
+        c, nxt = code[i], (code[i + 1] if i + 1 < n else "")
+        if state is None:
+            if c == "/" and nxt == "/":
+                state = "//"; i += 2; continue
+            if c == "/" and nxt == "*":
+                state = "/*"; i += 2; continue
+            if c in "'\"`":
+                state = c
+            elif c in "{([":
+                depth += 1
+            elif c in "})]":
+                depth = max(0, depth - 1)
+            elif c == "\n":
+                cands.append((i + 1, depth))
+        elif state == "//":
+            if c == "\n":
+                state = None; cands.append((i + 1, depth))
+        elif state == "/*":
+            if c == "*" and nxt == "/":
+                state = None; i += 2; continue
+        else:                                  # inside a string
+            if c == "\\":
+                i += 2; continue
+            if c == state:
+                state = None
+            elif c == "\n" and state != "`":
+                state = None                   # unterminated quote (regex etc.): recover
+        i += 1
+
+    parts, start = [], 0
+    while n - start > PART_MAX:
+        lo, hi = start + PART_MAX // 3, start + PART_MAX
+        window = [(o, d) for o, d in cands if lo < o <= hi]
+        pick = None
+        for want in (0, 1, 2):
+            ds = [o for o, d in window if d == want]
+            if ds:
+                pick = ds[-1]; break
+        if pick is None:
+            pick = window[-1][0] if window else hi
+        parts.append(code[start:pick]); start = pick
+    parts.append(code[start:])
+    return [p for p in parts if p.strip()]
+
+
+def _original_text(root, rel):
+    """The ORIGINAL source (the backup once the file has been saved, so parts stay stable)."""
+    b = root / BACKUP_DIR / rel
+    return (b if b.is_file() else root / rel).read_text(encoding="utf-8", errors="replace")
+
+
+def _parts_dir(root, rel):
+    return root / PARTS_DIR / rel.replace("/", "__")
+
+
+def _parts_done(root, rel, total):
+    d, k = _parts_dir(root, rel), 0
+    while k < total and (d / f"{k + 1}.part").is_file():
+        k += 1
+    return k
+
+
+def _assemble(root, rel, total):
+    d = _parts_dir(root, rel)
+    text = "".join((d / f"{i}.part").read_text(encoding="utf-8").rstrip("\n") + "\n"
+                   for i in range(1, total + 1))
+    msg = rewrite_save(rel, text)
+    return (f"all {total} parts received and assembled.\n{msg}\n"
+            f'Next: call rewrite_done(file="{rel}").')
+
+
+def _chunk_prompt(root, cfg, rel, orig, header, route):
+    parts = _split_source(orig)
+    total = len(parts)
+    if _state(root).get(rel, {}).get("saved"):
+        return f'{header}\nAll {total} parts are already assembled and saved. Call rewrite_done(file="{rel}").'
+    done = _parts_done(root, rel, total)
+    if done == total:
+        return _assemble(root, rel, total)
+    k = done + 1
+    lang, alias = cfg["language"], cfg["types_alias"]
+
+    schema = []
+    for p in _related_schema(root, cfg, orig):
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        schema.append(f"### {_rel(root, p)}\n{_fence(txt[:SCHEMA_MAX_CHARS], p.suffix.lstrip('.'))}")
+    types_files = sorted(p.name for p in (root / TYPES_DIR).glob("*") if p.is_file())
+    first = ""
+    if k > 1:
+        first = ("\n## Part 1 as already rewritten (imports and shared names; do NOT repeat them)\n"
+                 + _fence((_parts_dir(root, rel) / "1.part").read_text(encoding="utf-8")[:3000], lang))
+
+    return f"""{header}
+{"ROUTE: " + route if route else ""}
+LARGE FILE: it is rewritten in {total} parts. Parts done: {done}/{total}.
+
+## Part {k} of {total} - original source
+{_fence(parts[k - 1], lang)}
+{first}
+## Related MongoDB schema (field types)
+{chr(10).join(schema) if schema else "(none matched; call rewrite_schema)"}
+
+## Context
+- DB helper: {_find_db_helper(root, cfg) or "NOT FOUND"}
+- Existing type files in {TYPES_DIR}/: {", ".join(types_files) or "none"}
+- Tables already in {SQL_NAME}: {", ".join(_existing_tables(root)) or "none"}
+- Types are imported from "{alias}/<file_name>"
+
+## Rules for this part
+1. Rewrite ONLY this part: MongoDB calls -> MySQL queries with `?` placeholders. Keep everything else, including
+   logic, HTTP status codes and response shapes, exactly as in the source.
+2. The part may start or end in the middle of a function. Keep braces and structure exactly as in the source so
+   the parts join into valid code. Never close or open anything the source does not.
+3. Part 1 holds the imports: remove MongoDB imports, add `import db from "@/lib/db"` and the type imports.
+   Later parts contain NO imports.
+4. Send the COMPLETE rewritten part, no "..." placeholders.
+5. Call rewrite_part(file="{rel}", part={k}, content=<rewritten part>).
+6. If this part uses a table that is not in {SQL_NAME}, call rewrite_append_sql. Use rewrite_write_types for new types.
+7. After the last part the file is assembled and saved automatically. Do NOT call rewrite_save. Then call rewrite_done.
+"""
+
+
+def rewrite_part(file, part, content):
+    """Large files: submit the rewritten version of one part."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    rel = "/".join(re.split(r"[\\/]+", file.strip()))
+    if rel not in {p for _, p in _read_checklist(root)}:
+        return f"ERROR: {rel} is not in the checklist"
+    total = len(_split_source(_original_text(root, rel)))
+    try:
+        part = int(part)
+    except (TypeError, ValueError):
+        return "ERROR: part must be an integer"
+    done = _parts_done(root, rel, total)
+    if not 1 <= part <= total:
+        return f"ERROR: part must be between 1 and {total}"
+    if part > done + 1:
+        return f"ERROR: send part {done + 1} first"
+    if not content or not content.strip():
+        return "ERROR: content is empty"
+    if re.search(r"//\s*\.\.\.|/\*\s*\.\.\.", content):
+        return "ERROR: content contains a '...' placeholder. Send the COMPLETE part."
+    if part > 1 and re.search(r"^\s*import\s.+from\s", content, re.M):
+        return "ERROR: only part 1 may contain imports. Remove them from this part."
+
+    d = _parts_dir(root, rel)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{part}.part").write_text(content, encoding="utf-8", newline="\n")
+
+    warn = ""
+    if MONGO_RX.search(_strip_comments(content)):
+        warn = "\nWARNING: MongoDB references remain in this part. Send it again with part=%d." % part
+    done = _parts_done(root, rel, total)
+    if done < total:
+        return f"part {part}/{total} accepted.{warn}\n\n" + rewrite_next()
+    return _assemble(root, rel, total) + warn
+
 # ------------------------------------------------------------------ next / status
 def _related_schema(root, cfg, source):
     out = []
@@ -205,6 +378,10 @@ def _related_schema(root, cfg, source):
 def _fence(code, lang):
     return f"```{lang}\n{code}\n```"
 
+def _pending(root, items):
+    skipped = _state(root).get("skipped", {})
+    return [p for d, p in items if not d and p not in skipped], skipped
+    
 
 def rewrite_next():
     """Return the next unchecked api file with everything needed to rewrite it."""
@@ -212,10 +389,13 @@ def rewrite_next():
     if not root:
         return NOT_INIT
     items = _read_checklist(root)
-    todo = [p for d, p in items if not d]
+    st = _state(root)
+    todo, skipped = _pending(root, items)
     if not todo:
-        return (f"ALL DONE: {len(items)}/{len(items)} files rewritten. "
-                f"Final step: tell the user to review {SQL_NAME} and the {TYPES_DIR}/ folder.")
+        tail = ("\nSkipped (manual work needed):\n" + "\n".join(f"- {p}: {r}" for p, r in skipped.items())
+                if skipped else "")
+        return (f"ALL DONE: {len(items) - len(skipped)}/{len(items)} files rewritten. "
+                f"Final step: tell the user to review {SQL_NAME} and the {TYPES_DIR}/ folder.{tail}")
 
     rel = todo[0]
     src_path = root / rel
@@ -223,16 +403,14 @@ def rewrite_next():
         return f"ERROR: checklist file is missing on disk: {rel}"
     source = src_path.read_text(encoding="utf-8", errors="replace")
     route = _read_meta(root).get(rel, "")
-    st = _state(root)
-    skipped = st.get("skipped", {})
-    todo = [p for d, p in items if not d and p not in skipped]
-    if not todo:
-        tail = ("\nSkipped (manual work needed):\n" + "\n".join(f"- {p}: {r}" for p, r in skipped.items())
-                if skipped else "")
-        return (f"ALL DONE: {len(items) - len(skipped)}/{len(items)} files rewritten. "
-                f"Final step: tell the user to review {SQL_NAME} and the {TYPES_DIR}/ folder.{tail}")
     st["current"] = rel
     _save_state(root, st)
+
+    route = _read_meta(root).get(rel, "")
+    orig = _original_text(root, rel)
+    if len(orig) > CHUNK_THRESHOLD:
+        header = f"NEXT FILE ({len(items) - len(todo) + 1}/{len(items)}): {rel}"
+        return _chunk_prompt(root, cfg, rel, orig, header, route)
 
     lang = cfg["language"]
     alias = cfg["types_alias"]
@@ -257,7 +435,8 @@ def rewrite_next():
                      f"Reuse existing files in {TYPES_DIR}/ when the entity already has one; otherwise create "
                      f"{TYPES_DIR}/<file_name>.js with rewrite_write_types (JSDoc @typedef per row/payload, end with `export {{}};`).")
 
-    return f"""NEXT FILE ({len(items) - len(todo) + 1}/{len(items)}): {rel}
+    n_done = sum(1 for d, _ in items if d)
+    return f"""NEXT FILE ({n_done + 1}/{len(items)}): {rel}
 {"ROUTE: " + route if route else ""}
 {"WARNING: file is large (" + str(len(source)) + " chars). Rewrite it completely, do not abbreviate." if len(source) > SOURCE_WARN_CHARS else ""}
 ## Source
@@ -437,6 +616,7 @@ def rewrite_done(file):
         return f"NOT DONE: {rel}\n- " + "\n- ".join(problems) + "\nFix, rewrite_save again, then call rewrite_done."
 
     _write_checklist(root, [(d or p == rel, p) for d, p in items])
+    shutil.rmtree(_parts_dir(root, rel), ignore_errors=True)
     info = _state(root).get(rel, {})
     note = ""
     if not info.get("tables"):
@@ -469,6 +649,7 @@ REWRITE_TOOLS = {
     "rewrite_append_sql": lambda a: rewrite_append_sql(a["sql"]),
     "rewrite_done": lambda a: rewrite_done(a["file"]),
     "rewrite_skip": lambda a: rewrite_skip(a["file"], a.get("reason", "")),
+    "rewrite_part": lambda a: rewrite_part(a["file"], a["part"], a["content"]),
 }
 
 

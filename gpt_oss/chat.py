@@ -269,7 +269,7 @@ def main(args):
             if last_message.channel == "commentary" and last_message.recipient and last_message.recipient.startswith("functions."):
                 tool_name = last_message.recipient.split(".", 1)[1]
                 result = [run_tool(profiles, last_message)]
-                if tool_name == "rewrite_done" and result[0].content[0].text.startswith("checked off"):
+                if (tool_name in ("rewrite_done", "rewrite_part") and result[0].content[0].text.startswith(("checked off", "part ", "all "))):
                     # file finished: drop all earlier files from context.
                     # keep system + developer + first user message, then only this call and its result
                     first_user = next(i for i, m in enumerate(messages) if m.author.role == Role.USER)

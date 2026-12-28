@@ -2,6 +2,7 @@
 import importlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -61,7 +62,7 @@ def compact_tool_output(tool_name: str, text: str, max_lines: int = 12) -> str:
     if not tool_name.startswith("rewrite_"):
         return text
     # drop the next file's source and schema, keep "checked off ..." / "NEXT FILE ..." / ROUTE lines
-    head = text.split("\n## Source", 1)[0]
+    head = re.split(r"\n## (?:Source|Part)", text, maxsplit=1)[0]
     lines = [l for l in head.splitlines() if l.strip()]
     if len(lines) > max_lines:
         lines = lines[:max_lines] + [f"[... {len(lines) - max_lines} more lines]"]
@@ -169,6 +170,13 @@ def _rewrite_profile() -> Profile:
         "Returns the next file.",
         {"file": _s("The file to defer."), "reason": _s("One short sentence.")},
         ["file"]),
+        _tool("rewrite_part",
+        "Large files only: submit the rewritten version of ONE part. After the last part the "
+        "file is assembled and saved automatically. Returns the next part or the next step.",
+        {"file": _s("Path exactly as given by rewrite_next."),
+        "part": _i("Part number shown by rewrite_next."),
+        "content": _s("The complete rewritten part only.")},
+        ["file", "part", "content"]),
     ]
     def setup(args):
         os.environ["REWRITE_ROOT"] = str(Path(args.rewrite_root).resolve())

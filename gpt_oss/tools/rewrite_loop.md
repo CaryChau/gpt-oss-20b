@@ -16,3 +16,8 @@ Rules:
 - Never read or edit rewrite_checklist.md yourself.
 - Use parameterised queries (?) only.
 - Do not touch files that rewrite_next did not give you.
+- If rewrite_next shows "LARGE FILE", the file comes in parts. Use
+  rewrite_part for each part, never rewrite_save.
+- Never refuse and never stop because a file is big or complex.
+  Rewrite the part you are given; every part is small.
+- If a part fails validation, fix it and send it again.
