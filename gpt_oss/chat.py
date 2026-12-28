@@ -269,7 +269,13 @@ def main(args):
             if last_message.channel == "commentary" and last_message.recipient and last_message.recipient.startswith("functions."):
                 tool_name = last_message.recipient.split(".", 1)[1]
                 result = [run_tool(profiles, last_message)]
-                messages += result
+                if tool_name == "rewrite_done" and result[0].content[0].text.startswith("checked off"):
+                    # file finished: drop all earlier files from context.
+                    # keep system + developer + first user message, then only this call and its result
+                    first_user = next(i for i, m in enumerate(messages) if m.author.role == Role.USER)
+                    messages = messages[:first_user + 1] + [last_message] + result
+                else:
+                    messages += result
             elif last_message.recipient.startswith("browser."):
                 assert args.browser, "Browser tool is not enabled"
                 tool_name = "Search"

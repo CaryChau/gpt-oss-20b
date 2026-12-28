@@ -224,6 +224,13 @@ def rewrite_next():
     source = src_path.read_text(encoding="utf-8", errors="replace")
     route = _read_meta(root).get(rel, "")
     st = _state(root)
+    skipped = st.get("skipped", {})
+    todo = [p for d, p in items if not d and p not in skipped]
+    if not todo:
+        tail = ("\nSkipped (manual work needed):\n" + "\n".join(f"- {p}: {r}" for p, r in skipped.items())
+                if skipped else "")
+        return (f"ALL DONE: {len(items) - len(skipped)}/{len(items)} files rewritten. "
+                f"Final step: tell the user to review {SQL_NAME} and the {TYPES_DIR}/ folder.{tail}")
     st["current"] = rel
     _save_state(root, st)
 
@@ -436,6 +443,18 @@ def rewrite_done(file):
         note = "\n(note: no tables were appended for this file; fine if they were added by an earlier file)"
     return f"checked off {rel}{note}\n\n" + rewrite_next()
 
+def rewrite_skip(file, reason):
+    """Defer a file the model cannot rewrite (too large/complex). It is listed at the end."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    rel = "/".join(re.split(r"[\\/]+", file.strip()))
+    if rel not in {p for _, p in _read_checklist(root)}:
+        return f"ERROR: {rel} is not in the checklist"
+    st = _state(root)
+    st.setdefault("skipped", {})[rel] = reason[:200]
+    _save_state(root, st)
+    return f"skipped {rel} (needs manual rewrite)\n\n" + rewrite_next()
 
 # ------------------------------------------------------------------ harmony dispatch
 # merge into the TOOLS dict used by handle_harmony():
@@ -449,6 +468,7 @@ REWRITE_TOOLS = {
     "rewrite_write_types": lambda a: rewrite_write_types(a["name"], a["content"], a.get("overwrite", False)),
     "rewrite_append_sql": lambda a: rewrite_append_sql(a["sql"]),
     "rewrite_done": lambda a: rewrite_done(a["file"]),
+    "rewrite_skip": lambda a: rewrite_skip(a["file"], a.get("reason", "")),
 }
 
 

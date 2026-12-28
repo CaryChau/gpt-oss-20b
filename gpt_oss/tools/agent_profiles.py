@@ -164,6 +164,11 @@ def _rewrite_profile() -> Profile:
               "List the MongoDB schema folder, or read one schema file.",
               {"file": _s("Optional schema file path.")}),
         _tool("rewrite_status", "Show progress and tables created so far."),
+        _tool("rewrite_skip",
+        "Last resort: defer a file that is too large or complex to rewrite in one go. "
+        "Returns the next file.",
+        {"file": _s("The file to defer."), "reason": _s("One short sentence.")},
+        ["file"]),
     ]
     def setup(args):
         os.environ["REWRITE_ROOT"] = str(Path(args.rewrite_root).resolve())
