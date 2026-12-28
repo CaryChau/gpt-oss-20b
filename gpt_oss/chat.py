@@ -373,7 +373,15 @@ def main(args):
                 result = [message]
                 messages += result
             else:
-                raise ValueError(f"Unknown tool or function call: {last_message.recipient}")
+                # never crash the session on a bad recipient; tell the model instead
+                tool_name = "unknown"
+                result = [
+                    Message.from_author_and_content(
+                        Author.new(Role.TOOL, recipient),
+                        f"ERROR: unknown recipient '{recipient}'. Use one of the declared functions.",
+                    ).with_recipient("assistant").with_channel(last_message.channel or "commentary")
+                ]
+                messages += result
             # Print the tool or function call result
             if args.raw:
                 rendered_result = encoding.render_conversation(Conversation.from_messages(result))

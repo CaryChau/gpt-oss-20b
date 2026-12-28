@@ -218,5 +218,5 @@ def run_tool(profiles: list[Profile], call: Message) -> Message:
     except Exception as e:
         result = f"ERROR: {e}"
     return (Message.from_author_and_content(Author.new(Role.TOOL, f"functions.{name}"), result)
-            .with_recipient("assistant")
-            .with_channel("commentary"))
+        .with_recipient("assistant")
+        .with_channel(call.channel or "commentary"))
