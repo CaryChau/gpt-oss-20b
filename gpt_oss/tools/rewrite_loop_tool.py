@@ -289,7 +289,7 @@ def _chunk_prompt(root, cfg, rel, orig, header, route):
         txt = p.read_text(encoding="utf-8", errors="replace")
         schema.append(f"### {_rel(root, p)}\n{_fence(txt[:SCHEMA_MAX_CHARS], p.suffix.lstrip('.'))}")
     types_files = sorted(p.name for p in (root / TYPES_DIR).glob("*") if p.is_file())
-        first = ""
+    first = ""
     if k > 1:
         first = ("\n## Part 1 as already rewritten (imports and shared names; do NOT repeat them)\n"
                  + _fence((_parts_dir(root, rel) / "1.part").read_text(encoding="utf-8")[:3000], lang))
