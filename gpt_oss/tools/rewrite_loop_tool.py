@@ -45,6 +45,9 @@ CHECK_RX = re.compile(r"^- \[( |x)\] (.+?)(?:\s+\|\s+(.*))?$")
 TABLE_RX = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"]?(\w+)[`\"]?", re.I)
 INDEX_RX = re.compile(r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+[`\"]?(\w+)[`\"]?", re.I)
 ALLOWED_SQL_RX = re.compile(r"^CREATE\s+(TABLE|(UNIQUE\s+)?INDEX)\b", re.I)
+PROTECT_MIN = int(os.environ.get("REWRITE_PROTECT_MIN", 400))   # min chars of markup to hide
+KEEP_RX = re.compile(r"/\*\s*__KEEP_(\d+)__\s*\*/")
+JSX_OPEN_RX = re.compile(r"\(\s*(?=<[A-Za-z>])")                # "(" directly followed by JSX
 
 
 # ------------------------------------------------------------------ plumbing
@@ -193,6 +196,46 @@ def rewrite_init(language, project_root, api_dir, schema_dir,
             f"  checklist: {len(items)} files ({sum(d for d, _ in items)} already done), "
             f"{skipped} skipped (no MongoDB usage; use include_all to force){warn}")
 
+def _protect(code):
+    """Replace big JSX blocks (no MongoDB inside) by /*__KEEP_n__*/. Deterministic.
+    Returns (masked_code, blocks)."""
+    out, blocks, pos = [], [], 0
+    for m in JSX_OPEN_RX.finditer(code):
+        if m.start() < pos:
+            continue                                   # nested inside a block already hidden
+        s, depth, i = m.end(), 1, m.end()
+        while i < len(code) and depth:
+            depth += (code[i] == "(") - (code[i] == ")")
+            i += 1
+        if depth:
+            continue                                   # unbalanced, leave it alone
+        body = code[s:i - 1]
+        if len(body) < PROTECT_MIN or MONGO_RX.search(body):
+            continue
+        blocks.append(body)
+        out.append(code[pos:m.start()] + f"(\n/*__KEEP_{len(blocks)}__*/\n)")
+        pos = i
+    out.append(code[pos:])
+    return "".join(out), blocks
+
+
+def _restore(content, blocks):
+    """Put hidden blocks back. Returns (text, list_of_missing_numbers)."""
+    used = set()
+
+    def sub(m):
+        n = int(m.group(1))
+        if 1 <= n <= len(blocks):
+            used.add(n)
+            return blocks[n - 1]
+        return m.group(0)
+
+    text = KEEP_RX.sub(sub, content)
+    return text, [n for n in range(1, len(blocks) + 1) if n not in used]
+
+
+def _masked(root, rel):
+    return _protect(_original_text(root, rel))
 
 # ------------------------------------------------------------------ rewrite part
 # ------------------------------------------------------------------ chunking
@@ -323,14 +366,15 @@ Part {k} of {total}: a short section of about {n_lines} lines. Translate it mech
    logic, HTTP status codes and response shapes, exactly as in the source.
 2. The part may start or end in the middle of a function. Keep braces and structure exactly as in the source so
    the parts join into valid code. Never close or open anything the source does not.
-3. Part 1 holds the imports: remove MongoDB imports, add `import db from "@/lib/db"` and the type imports.
+3. Lines like /*__KEEP_n__*/ stand for protected markup. Copy each one unchanged, on its own line, in the same
+4. Part 1 holds the imports: remove MongoDB imports, add `import db from "@/lib/db"` and the type imports.
    Later parts contain NO imports.
-4. Send the COMPLETE rewritten part, no "..." placeholders.
-5. If this part uses a table that is not in {SQL_NAME}, FIRST call rewrite_append_sql. If it needs a new type, call
+5. Send the COMPLETE rewritten part, no "..." placeholders.
+6. If this part uses a table that is not in {SQL_NAME}, FIRST call rewrite_append_sql. If it needs a new type, call
    rewrite_write_types. Do this before step 6, because the next call replaces your context.
-6. Then call rewrite_part(file="{rel}", part={k}, content=<rewritten part>).
-7. After the last part the file is assembled and saved automatically. Do NOT call rewrite_save. Then call rewrite_done.
-8. Every turn ends with a tool call. Do not write an explanation.
+7. Then call rewrite_part(file="{rel}", part={k}, content=<rewritten part>).
+8. After the last part the file is assembled and saved automatically. Do NOT call rewrite_save. Then call rewrite_done.
+9. Every turn ends with a tool call. Do not write an explanation.
 """
 
 
@@ -342,7 +386,9 @@ def rewrite_part(file, part, content):
     rel = "/".join(re.split(r"[\\/]+", file.strip()))
     if rel not in {p for _, p in _read_checklist(root)}:
         return f"ERROR: {rel} is not in the checklist"
-    total = len(_split_source(_original_text(root, rel)))
+    masked = _masked(root, rel)[0]
+    parts_all = _split_source(masked)
+    total = len(parts_all)
     try:
         part = int(part)
     except (TypeError, ValueError):
@@ -358,6 +404,10 @@ def rewrite_part(file, part, content):
         return "ERROR: content contains a '...' placeholder. Send the COMPLETE part."
     if part > 1 and re.search(r"^\s*import\s.+from\s", content, re.M):
         return "ERROR: only part 1 may contain imports. Remove them from this part."
+    want = sorted(KEEP_RX.findall(parts_all[part - 1]))
+    if sorted(KEEP_RX.findall(content)) != want:
+        return ("ERROR: this part contains protected markup lines like /*__KEEP_1__*/. "
+                "Copy them unchanged, exactly where they appear in the source.")
 
     d = _parts_dir(root, rel)
     d.mkdir(parents=True, exist_ok=True)
@@ -412,12 +462,13 @@ def rewrite_next():
     if not src_path.is_file():
         return f"ERROR: checklist file is missing on disk: {rel}"
     source = src_path.read_text(encoding="utf-8", errors="replace")
+    source = _protect(source)[0]
     route = _read_meta(root).get(rel, "")
     st["current"] = rel
     _save_state(root, st)
 
     route = _read_meta(root).get(rel, "")
-    orig = _original_text(root, rel)
+    orig = _masked(root, rel)[0]
     if len(orig) > CHUNK_THRESHOLD:
         header = f"NEXT FILE ({len(items) - len(todo) + 1}/{len(items)}): {rel}"
         return _chunk_prompt(root, cfg, rel, orig, header, route)
@@ -466,6 +517,8 @@ def rewrite_next():
 {type_rule}
 4. Rewrite each data query as MySQL with parameterised `?` placeholders (never string concatenation).
    Keep the HTTP response shape unchanged (alias columns, e.g. `id AS _id`, if clients expect old names).
+   Lines like /*__KEEP_n__*/ stand for protected markup. Copy each one unchanged, on its own line, in the same
+   place. Never expand, edit or delete them, or rewrite_save will reject the file.
 5. Call rewrite_save(file="{rel}", content=<the COMPLETE rewritten file>).
 6. Call rewrite_append_sql with CREATE TABLE for every table this file uses that is not in the list above.
    Mapping: _id -> `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY; String -> VARCHAR(255)/TEXT;
@@ -524,6 +577,14 @@ def rewrite_save(file, content):
     if not backup.exists() and target.is_file():
         backup.parent.mkdir(parents=True, exist_ok=True)
         backup.write_bytes(target.read_bytes())
+
+    blocks = _masked(root, rel)[1]
+    if blocks:
+        content, missing = _restore(content, blocks)
+        if missing:
+            return ("ERROR: protected markup lines are missing: "
+                    + ", ".join(f"/*__KEEP_{n}__*/" for n in missing)
+                    + ". Keep every such line exactly as in the source and save again.")
     target.write_text(content, encoding="utf-8", newline="\n")
 
     st = _state(root)

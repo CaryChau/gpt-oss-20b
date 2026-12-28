@@ -223,7 +223,11 @@ def run_tool(profiles: list[Profile], call: Message) -> Message:
         if name not in handlers:
             result = f"ERROR: unknown tool '{name}'. Available: {', '.join(sorted(handlers))}"
         else:
-            result = str(handlers[name](json.loads(call.content[0].text or "{}")))
+            raw = (call.content[0].text or "{}").strip()
+            args, end = json.JSONDecoder().raw_decode(raw)
+            if raw[end:].strip(" \n\r\t}"):
+                raise json.JSONDecodeError("unexpected trailing data", raw, end)
+            result = str(handlers[name](args))
     except json.JSONDecodeError as e:
         result = f"ERROR: arguments are not valid JSON: {e}"
     except KeyError as e:
