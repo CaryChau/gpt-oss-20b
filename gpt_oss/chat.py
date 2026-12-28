@@ -259,10 +259,8 @@ def main(args):
     while True:
         last_message = messages[-1]
         if last_message.recipient is None:
-            if (rewrite_active
-                and last_message.author.role == Role.ASSISTANT
-                and last_message.channel == "final"):
-            task = rewrite_loop_tool.rewrite_next()
+            if (rewrite_active and last_message.author.role == Role.ASSISTANT and last_message.channel == "final"):
+                task = rewrite_loop_tool.rewrite_next()
             if not task.startswith("ALL DONE") and nudges < MAX_NUDGES:
                 nudges += 1
                 # drop the refusal (everything after the last tool result)
