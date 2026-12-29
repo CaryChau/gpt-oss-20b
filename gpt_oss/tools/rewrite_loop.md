@@ -22,3 +22,5 @@ Rules:
   Rewrite the part you are given; every part is small.
 - If a part fails validation, fix it and send it again.
 - Each part is a short mechanical translation. Never answer with prose: every turn ends with a tool call.
+- There is no time limit and no length limit. Never call rewrite_done before the file has been saved.
+  Never answer with prose: every turn ends with a tool call.

@@ -674,7 +674,8 @@ def rewrite_done(file):
     if rel not in {p for _, p in items}:
         return f"ERROR: {rel} is not in the checklist"
     if not _state(root).get(rel, {}).get("saved"):
-        return f"ERROR: {rel} has not been saved with rewrite_save yet"
+        return (f"ERROR: {rel} is not rewritten yet. rewrite_done only confirms finished work. "
+                "Rewrite the file now using the task below.\n\n" + rewrite_next())
 
     code = (root / rel).read_text(encoding="utf-8", errors="replace")
     problems = []
