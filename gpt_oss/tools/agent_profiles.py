@@ -10,7 +10,23 @@ from typing import Callable
 from openai_harmony import Author, DeveloperContent, Message, Role, ToolDescription
 
 PROMPT_DIR = Path(os.environ.get("AGENT_PROMPT_DIR", Path(__file__).parent))
-
+_LEAK_RX = re.compile(r'"\s*,\s*"(?:commentary|analysis|final)\b'
+                      r'|<\|(?:constrain|message|call|end|start|channel)\|>')
+def parse_tool_args(text: str) -> dict:
+    raw = (text or "{}").strip()
+    try:
+        obj, end = json.JSONDecoder().raw_decode(raw)
+        if raw[end:].strip(" \n\r\t}"):
+            raise json.JSONDecodeError("trailing data", raw, end)
+        return obj
+    except json.JSONDecodeError:
+        m = _LEAK_RX.search(raw)
+        if not m:
+            raise
+        cut = raw[:m.start()].rstrip()
+        if not cut.endswith('"'):
+            cut += '"'
+        return json.loads(cut + "}") 
 # ------------------------------------------------------------------ schema helpers
 def _s(desc):  return {"type": "string", "description": desc}
 def _i(desc):  return {"type": "integer", "description": desc}
@@ -230,10 +246,8 @@ def run_tool(profiles: list[Profile], call: Message) -> Message:
         if name not in handlers:
             result = f"ERROR: unknown tool '{name}'. Available: {', '.join(sorted(handlers))}"
         else:
-            raw = (call.content[0].text or "{}").strip()
-            args, end = json.JSONDecoder().raw_decode(raw)
-            if raw[end:].strip(" \n\r\t}"):
-                raise json.JSONDecodeError("unexpected trailing data", raw, end)
+            # raw = (call.content[0].text or "{}").strip()
+            args = parse_tool_args(call.content[0].text)
             result = str(handlers[name](args))
     except json.JSONDecodeError as e:
         result = f"ERROR: arguments are not valid JSON: {e}"
