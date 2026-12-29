@@ -215,9 +215,16 @@ def build_developer_message(profiles: list[Profile], extra_instructions: str = "
 
 
 # ------------------------------------------------------------------ tool execution
+BLOCKED_TOOLS = {"rewrite_skip"}
 def run_tool(profiles: list[Profile], call: Message) -> Message:
     """Take an assistant message addressed to functions.<name>; return the tool reply message."""
     name = (call.recipient or "").split(".", 1)[-1]
+    if name in BLOCKED_TOOLS:
+        result = ("ERROR: no such tool. Files cannot be skipped. Rewrite the part you were given "
+                  "and call rewrite_part (or rewrite_save).")
+        return (Message.from_author_and_content(Author.new(Role.TOOL, f"functions.{name}"), result)
+                .with_recipient("assistant")
+                .with_channel(call.channel or "commentary"))
     handlers = {k: v for p in profiles for k, v in p.handlers.items()}
     try:
         if name not in handlers:

@@ -25,8 +25,8 @@ from pathlib import Path
 
 import shutil
 
-CHUNK_THRESHOLD = int(os.environ.get("REWRITE_CHUNK_THRESHOLD", 8000))  # chars
-PART_MAX = int(os.environ.get("REWRITE_PART_MAX", 3500))                 # chars per part
+CHUNK_THRESHOLD = int(os.environ.get("REWRITE_CHUNK_THRESHOLD", 6000))  # chars
+PART_MAX = int(os.environ.get("REWRITE_PART_MAX", 2500))                 # chars per part
 PARTS_DIR = ".rewrite_parts"
 
 CONFIG_NAME, CHECKLIST_NAME = ".rewrite_config.json", "rewrite_checklist.md"
@@ -328,9 +328,9 @@ def _chunk_prompt(root, cfg, rel, orig, header, route):
     lang, alias = cfg["language"], cfg["types_alias"]
 
     schema = []
-    for p in _related_schema(root, cfg, orig):
+    for p in _related_schema(root, cfg, parts[k-1]):
         txt = p.read_text(encoding="utf-8", errors="replace")
-        schema.append(f"### {_rel(root, p)}\n{_fence(txt[:SCHEMA_MAX_CHARS], p.suffix.lstrip('.'))}")
+        schema.append(f"### {_rel(root, p)}\n{_fence(txt[:3000], p.suffix.lstrip('.'))}")
     types_files = sorted(p.name for p in (root / TYPES_DIR).glob("*") if p.is_file())
     first = ""
     if k > 1:
@@ -439,8 +439,7 @@ def _fence(code, lang):
     return f"```{lang}\n{code}\n```"
 
 def _pending(root, items):
-    skipped = _state(root).get("skipped", {})
-    return [p for d, p in items if not d and p not in skipped], skipped
+    return [p for d, p in items if not d], {}
     
 
 def rewrite_next():
