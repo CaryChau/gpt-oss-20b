@@ -49,6 +49,287 @@ PROTECT_MIN = int(os.environ.get("REWRITE_PROTECT_MIN", 400))   # min chars of m
 KEEP_RX = re.compile(r"/\*\s*__KEEP_(\d+)__\s*\*/")
 JSX_OPEN_RX = re.compile(r"\(\s*(?=<[A-Za-z>])")                # "(" directly followed by JSX
 
+# ------------------------------------------------------------------ normalize (second pass)
+NORM_CHECKLIST, NORM_BACKUP = "normalize_checklist.md", ".rewrite_backup_norm"
+
+
+def _snake(s):
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", s).lower()
+
+
+def _parse_rule(spec):
+    """'products.productVariants=product_variants:productId' -> (path, rule)"""
+    path, _, rhs = spec.partition("=")
+    path, rhs = path.strip(), rhs.strip()
+    table, _, fk = rhs.partition(":")
+    if not re.fullmatch(r"\w+\.\w+", path) or not re.fullmatch(r"\w+", table) or (fk and not re.fullmatch(r"\w+", fk)):
+        raise ValueError(f"bad rule '{spec}'. Use parent.field=child_table[:foreignKey]")
+    rule = {"table": table}
+    if fk:
+        rule["foreignKey"] = fk
+    return path, rule
+
+
+def _set_normalize(root, specs):
+    f = root / CONFIG_NAME
+    cfg = json.loads(f.read_text(encoding="utf-8"))
+    norm = cfg.setdefault("normalize", {})
+    try:
+        for s in specs:
+            path, rule = _parse_rule(s)
+            norm[path] = rule
+    except ValueError as e:
+        return f"ERROR: {e}"
+    f.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return f"normalize rules: {len(norm)}"
+
+
+def _rules(cfg):
+    raw = cfg.get("normalize") or {}
+    by_field = {p.split(".")[1]: r["table"] for p, r in raw.items()}
+    out = []
+    for path, r in raw.items():
+        parent, field = path.split(".")
+        out.append({"path": path, "parent": parent, "field": field, "table": r["table"],
+                    "parentTable": r.get("parentTable") or by_field.get(parent) or _snake(parent),
+                    "fk": r.get("foreignKey") or (parent[0].lower() + parent[1:]).rstrip("s") + "Id"})
+    return out
+
+
+def _norm_lines(cfg):
+    """Used by rewrite_next (first pass) so new files are normalized from the start."""
+    return "\n".join(f"- {r['path']} -> table {r['table']} (foreign key {r['fk']} -> {r['parentTable']}.id)"
+                     for r in _rules(cfg)) or "(none: use JSON for nested data unless the rule above applies)"
+
+
+def _table_block(root, table):
+    f = root / SQL_NAME
+    if not f.is_file():
+        return None
+    m = re.search(rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"]?{re.escape(table)}[`\"]?\s*\(.*?\n\)[^;]*;",
+                  f.read_text(encoding="utf-8"), re.I | re.S)
+    return m.group(0) if m else None
+
+
+def _has_column(block, col):
+    return bool(block and re.search(rf"^\s*[`\"]?{re.escape(col)}[`\"]?\s+[A-Za-z]", block, re.M))
+
+
+def _read_norm(root):
+    f, items = root / NORM_CHECKLIST, []
+    if f.is_file():
+        for line in f.read_text(encoding="utf-8").splitlines():
+            m = CHECK_RX.match(line)
+            if m:
+                items.append((m.group(1) == "x", m.group(2).split(" | ")[0].strip(), (m.group(3) or "").strip()))
+    return items
+
+
+def _write_norm(root, items):
+    head = ("# Normalize checklist (second pass)\n\nFormat: path | rules that apply\n"
+            "Managed by rewrite_loop_tool.py. Do not edit by hand.\n\n")
+    (root / NORM_CHECKLIST).write_text(
+        head + "\n".join(f"- [{'x' if d else ' '}] {p} | {m}" for d, p, m in items) + "\n", encoding="utf-8")
+
+
+def normalize_build():
+    """List finished api files that still use a nested field as JSON instead of its child table."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    rules = _rules(cfg)
+    if not rules:
+        return "ERROR: no normalize rules in the config. Add them with the 'normalize' command."
+    old = {p: d for d, p, _ in _read_norm(root)}
+    rows = []
+    for done, rel in _read_checklist(root):
+        f = root / rel
+        if not done or not f.is_file():
+            continue
+        code = _strip_comments(f.read_text(encoding="utf-8", errors="replace"))
+        hit = [r["path"] for r in rules
+               if re.search(rf"\b{re.escape(r['field'])}\b", code)
+               and not re.search(rf"\b{re.escape(r['table'])}\b", code)]      # already uses the child table
+        if hit:
+            rows.append((old.get(rel, False), rel, ",".join(hit)))
+    _write_norm(root, rows)
+    return f"{NORM_CHECKLIST}: {len(rows)} files to normalize ({sum(d for d, _, _ in rows)} already done)"
+
+
+def normalize_next():
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    if not (root / NORM_CHECKLIST).is_file():
+        msg = normalize_build()
+        if msg.startswith("ERROR"):
+            return msg
+    items = _read_norm(root)
+    todo = [(p, m) for d, p, m in items if not d]
+    if not todo:
+        return (f"ALL DONE: {len(items)}/{len(items)} files normalized. Tell the user to review {SQL_NAME}; "
+                "existing data must still be migrated into the child tables.")
+    rel, meta = todo[0]
+    src = root / rel
+    if not src.is_file():
+        return f"ERROR: checklist file is missing on disk: {rel}"
+    code = src.read_text(encoding="utf-8", errors="replace")
+    st = _state(root)
+    st["current"] = rel
+    _save_state(root, st)
+
+    rules = {r["path"]: r for r in _rules(cfg)}
+    mine = [rules[p] for p in meta.split(",") if p in rules]
+    blocks = []
+    for r in mine:
+        child, parent = _table_block(root, r["table"]), _table_block(root, r["parentTable"])
+        blocks.append(
+            f"### {r['path']} -> child table `{r['table']}`, foreign key `{r['fk']}` -> `{r['parentTable']}`.`id`\n"
+            + (f"- child table exists:\n{_fence(child, 'sql')}\n" if child else
+               "- child table `" + r["table"] + "` is NOT CREATED YET (do step 1)\n")
+            + (f"- parent table `{r['parentTable']}` still has column `{r['field']}` (do step 2)\n"
+               if _has_column(parent, r["field"]) else
+               f"- parent table `{r['parentTable']}`: column `{r['field']}` is already dropped\n"
+               if parent else f"- parent table `{r['parentTable']}` is not in {SQL_NAME}\n"))
+
+    schema = []
+    for p in _related_schema(root, cfg, code):
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        schema.append(f"### {_rel(root, p)}\n{_fence(txt[:4000], p.suffix.lstrip('.'))}")
+    lang = cfg["language"]
+    n_done = sum(1 for d, _, _ in items if d)
+
+    return f"""NORMALIZE ({n_done + 1}/{len(items)}): {rel}
+This file was already rewritten to MySQL, but it still keeps these nested fields in a JSON column.
+Change it to use the child tables.
+
+## Source
+{_fence(code, lang)}
+
+## Rules for this file
+{chr(10).join(blocks)}
+## MongoDB schema (field names and types of the sub-documents)
+{chr(10).join(schema) if schema else "(none matched; call rewrite_schema)"}
+
+## Steps
+1. For every child table that is NOT CREATED YET, call rewrite_append_sql with its CREATE TABLE: `id` CHAR(24)
+   NOT NULL PRIMARY KEY, the foreign key column CHAR(24) NOT NULL with an INDEX and a FOREIGN KEY to the parent `id`
+   ON DELETE CASCADE, then one column per field of the sub-document with the ORIGINAL names (camelCase stays
+   camelCase). Nested objects inside it stay JSON. ENGINE=InnoDB DEFAULT CHARSET=utf8mb4.
+2. For every parent column still present, call normalize_drop_column(table, column).
+3. Rewrite the queries in this file:
+   - reads: load the children (JOIN, or a second query WHERE foreign key = ?) and rebuild the same nested array
+     under the original field name, so the response shape does not change;
+   - inserts/updates of the parent: stop writing the JSON column; write the children (insert, update by id, or
+     delete + insert). Sub-documents without an id get one: crypto.randomBytes(12).toString("hex");
+   - deletes of the parent: delete its children too;
+   - conditions on the nested field (JSON_CONTAINS, JSON_EXTRACT ...) become normal WHERE/JOIN on the child table.
+4. Call normalize_save(file="{rel}", content=<the COMPLETE file>), then normalize_done(file="{rel}").
+"""
+
+
+def normalize_save(file, content):
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    rel = "/".join(re.split(r"[\\/]+", file.strip()))
+    items = {p: m for _, p, m in _read_norm(root)}
+    if rel not in items:
+        return f"ERROR: {rel} is not in the normalize checklist. Use the path given by normalize_next."
+    target = (root / rel).resolve()
+    if not _inside(root, target):
+        return "ERROR: path escapes the project root"
+    if not content or len(content.strip()) < 20:
+        return "ERROR: content is empty"
+    if re.search(r"//\s*\.\.\.|/\*\s*\.\.\.", content):
+        return "ERROR: content contains a '...' placeholder. Send the COMPLETE file."
+
+    rules = {r["path"]: r for r in _rules(cfg)}
+    bare, errors = _strip_comments(content), []
+    for p in items[rel].split(","):
+        r = rules.get(p)
+        if not r:
+            continue
+        if not re.search(rf"\b{re.escape(r['table'])}\b", bare):
+            errors.append(f"never queries the child table `{r['table']}`")
+        if re.search(r"JSON_\w+\(\s*[`\"']?" + re.escape(r["field"]) + r"\b", bare):
+            errors.append(f"still applies JSON_* functions to the column `{r['field']}`")
+    hits = sorted({m.group(0) for m in MONGO_RX.finditer(bare)})
+    if hits:
+        errors.append("MongoDB leftovers: " + ", ".join(hits[:5]))
+    if errors:
+        return "ERROR: not saved.\n- " + "\n- ".join(errors) + "\nFix and call normalize_save again."
+
+    backup = root / NORM_BACKUP / rel
+    if not backup.exists() and target.is_file():
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        backup.write_bytes(target.read_bytes())
+    target.write_text(content, encoding="utf-8", newline="\n")
+    st = _state(root)
+    st.setdefault("normalize", {}).setdefault(rel, {})["saved"] = True
+    _save_state(root, st)
+    return f"saved {rel}"
+
+
+def normalize_drop_column(table, column):
+    """Remove a normalized column from its CREATE TABLE in mysql.sql. Only rule fields are allowed."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    if not any(r["parentTable"].lower() == table.lower() and r["field"] == column for r in _rules(cfg)):
+        return "ERROR: only a column that is the field of a normalize rule can be dropped"
+    f = root / SQL_NAME
+    txt = f.read_text(encoding="utf-8")
+    m = re.search(rf"(CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"]?{re.escape(table)}[`\"]?\s*\()(.*?)(\n\)[^;]*;)",
+                  txt, re.I | re.S)
+    if not m:
+        return f"ERROR: table {table} not found in {SQL_NAME}"
+    rx = re.compile(rf"^\s*[`\"]?{re.escape(column)}[`\"]?\s+[A-Za-z]")
+    lines = m.group(2).split("\n")
+    keep = [l for l in lines if not rx.match(l)]
+    if len(keep) == len(lines):
+        return f"column {column} is not in {table}; nothing to do"
+    last = max(i for i, l in enumerate(keep) if l.strip())
+    keep[last] = keep[last].rstrip().rstrip(",")
+    f.write_text(txt[:m.start(2)] + "\n".join(keep) + txt[m.end(2):], encoding="utf-8", newline="\n")
+    left = re.search(rf"\b{re.escape(column)}\b", "\n".join(keep))
+    return f"dropped {table}.{column}" + (f"\nWARNING: `{column}` is still mentioned in {table} (an index?). Check it." if left else "")
+
+
+def normalize_done(file):
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    rel = "/".join(re.split(r"[\\/]+", file.strip()))
+    items = _read_norm(root)
+    meta = {p: m for _, p, m in items}
+    if rel not in meta:
+        return f"ERROR: {rel} is not in the normalize checklist"
+    if not _state(root).get("normalize", {}).get(rel, {}).get("saved"):
+        return f"ERROR: {rel} is not normalized yet. Do it now using the task below.\n\n" + normalize_next()
+    rules = {r["path"]: r for r in _rules(cfg)}
+    errors = []
+    for p in meta[rel].split(","):
+        r = rules.get(p)
+        if not r:
+            continue
+        if _table_block(root, r["table"]) is None:
+            errors.append(f"child table `{r['table']}` is not in {SQL_NAME}: call rewrite_append_sql")
+        if _has_column(_table_block(root, r["parentTable"]), r["field"]):
+            errors.append(f"`{r['parentTable']}`.`{r['field']}` is still a column: "
+                          f'call normalize_drop_column(table="{r["parentTable"]}", column="{r["field"]}")')
+    if errors:
+        return f"NOT DONE: {rel}\n- " + "\n- ".join(errors)
+    _write_norm(root, [(d or p == rel, p, m) for d, p, m in items])
+    return f"checked off {rel}\n\n" + normalize_next()
+
+
+NORMALIZE_TOOLS = {
+    "normalize_next": lambda a: normalize_next(),
+    "normalize_save": lambda a: normalize_save(a["file"], a["content"]),
+    "normalize_drop_column": lambda a: normalize_drop_column(a["table"], a["column"]),
+    "normalize_done": lambda a: normalize_done(a["file"]),
+}
 
 # ------------------------------------------------------------------ plumbing
 def _find_root():
@@ -145,8 +426,7 @@ def _find_db_helper(root, cfg):
 
 
 # ------------------------------------------------------------------ init
-def rewrite_init(language, project_root, api_dir, schema_dir,
-                 types_alias="@/mysql_types", include_all=False):
+def rewrite_init(language, project_root, api_dir, schema_dir, types_alias="@/mysql_types", include_all=False, normalize=()):
     """Create config + checklist. Safe to re-run: ticked items stay ticked."""
     language = (language or "").lower().strip()
     if language not in CODE_EXT:
@@ -166,8 +446,17 @@ def rewrite_init(language, project_root, api_dir, schema_dir,
         if not _inside(root, p):
             return f"ERROR: {label} must be inside the project root"
 
+    try:
+        prev = json.loads((root / CONFIG_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prev = {}
     cfg = {"language": language, "api_dir": _rel(root, api), "schema_dir": _rel(root, schema),
-           "types_alias": types_alias.rstrip("/")}
+           "types_alias": types_alias.rstrip("/"), "normalize": prev.get("normalize", {})}
+    (root / CONFIG_NAME).write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    if normalize:
+        res = _set_normalize(root, normalize)
+        if res.startswith("ERROR"):
+            return res
     (root / CONFIG_NAME).write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     (root / TYPES_DIR).mkdir(exist_ok=True)
     if not (root / SQL_NAME).exists():
@@ -489,9 +778,7 @@ def rewrite_next():
         schema_blocks.append(f"### {_rel(root, p)}\n{_fence(txt[:SCHEMA_MAX_CHARS] + cut, p.suffix.lstrip('.'))}")
     types_files = sorted(p.name for p in (root / TYPES_DIR).glob("*") if p.is_file())
     tables = _existing_tables(root)
-    norm = cfg.get("normalize", {})
-    norm_txt = ("\n".join(f"- {k} -> table {v}" for k, v in norm.items())
-                or "(none: use JSON for nested data unless the rule above applies)")
+
     if lang == "ts":
         type_rule = (f'3. Import the types you need: `import type {{ X }} from "{alias}/<file_name>"`. '
                      f"Reuse existing files in {TYPES_DIR}/ when the entity already has one; "
@@ -516,7 +803,7 @@ def rewrite_next():
 - DB helper: {helper or "NOT FOUND"} (read it first to learn its exports: query/execute/pool)
 - Existing type files in {TYPES_DIR}/: {", ".join(types_files) or "none"}
 - Tables already in {SQL_NAME}: {", ".join(tables) or "none"}
-- Normalized tables (use exactly these): {norm_txt}
+- Normalized tables (use exactly these): {_norm_lines(cfg)}
 
 ## Do these steps in order
 1. Remove every MongoDB/mongoose caller (imports, connect calls, models, ObjectId).
@@ -754,12 +1041,21 @@ def main():
     i.add_argument("--include-all", action="store_true", help="list files even without MongoDB usage")
     sub.add_parser("status")
     sub.add_parser("next")
+    i.add_argument("--normalize", nargs="*", default=[], help="parent.field=child_table[:foreignKey]")
+    n = sub.add_parser("normalize", help="add or replace rules without re-running init")
+    n.add_argument("--root", required=True)
+    n.add_argument("rules", nargs="+")
+    b = sub.add_parser("normalize-build")
+    b.add_argument("--root", required=True)
     a = ap.parse_args()
     if a.cmd == "init":
         os.environ["REWRITE_ROOT"] = str(Path(a.root).resolve())
-        print(rewrite_init(a.language, a.root, a.api, a.schema, a.types_alias, a.include_all))
+        print(rewrite_init(a.language, a.root, a.api, a.schema, a.types_alias, a.include_all, a.normalize))
     elif a.cmd == "status":
         print(rewrite_status())
+    elif a.cmd in ("normalize", "normalize-build"):
+        os.environ["REWRITE_ROOT"] = str(Path(a.root).resolve())
+        print(_set_normalize(Path(a.root).resolve(), a.rules) if a.cmd == "normalize" else normalize_build())
     else:
         print(rewrite_next())
 

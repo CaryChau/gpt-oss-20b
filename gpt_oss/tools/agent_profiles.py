@@ -75,7 +75,7 @@ def merge_tools(*groups) -> list:
 
 def compact_tool_output(tool_name: str, text: str, max_lines: int = 12) -> str:
     """Terminal display only. The model still receives the full text."""
-    if not tool_name.startswith("rewrite_"):
+    if not tool_name.startswith(("rewrite_", "normalize_")):
         return text
     # drop the next file's source and schema, keep "checked off ..." / "NEXT FILE ..." / ROUTE lines
     head = re.split(r"\n## (?:Source|Part)", text, maxsplit=1)[0]
@@ -224,8 +224,35 @@ def _convert_profile() -> Profile:
     return Profile("convert", "convert_rules.md", tools, cv.CONVERT_TOOLS, setup)
 
 
-PROFILES = {"php": _php_profile, "pdf": _pdf_profile, "rewrite": _rewrite_profile, "convert": _convert_profile}
 
+def _normalize_profile() -> Profile:
+    from . import rewrite_loop_tool as rw
+
+    tools = [
+        _tool("normalize_next", "Return the next finished API file that still keeps a nested field in a JSON "
+                                "column, with the child-table rules and steps."),
+        _tool("rewrite_append_sql", "Append CREATE TABLE / CREATE INDEX statements to mysql.sql. "
+                                    "Existing tables are skipped.",
+              {"sql": _s("One or more CREATE TABLE / CREATE INDEX statements.")}, ["sql"]),
+        _tool("normalize_drop_column", "Remove the JSON column of a normalized field from its CREATE TABLE "
+                                       "in mysql.sql.",
+              {"table": _s("Parent table."), "column": _s("The nested field's column.")}, ["table", "column"]),
+        _tool("normalize_save", "Overwrite the file with its COMPLETE version that uses the child tables.",
+              {"file": _s("Path exactly as given by normalize_next."),
+               "content": _s("The complete file.")}, ["file", "content"]),
+        _tool("normalize_done", "Verify tables and columns, tick the file and return the NEXT file.",
+              {"file": _s("The file just saved.")}, ["file"]),
+        _tool("rewrite_schema", "List the MongoDB schema folder, or read one schema file.",
+              {"file": _s("Optional schema file path.")}),
+    ]
+    handlers = {**{k: rw.REWRITE_TOOLS[k] for k in ("rewrite_append_sql", "rewrite_schema")},
+                **rw.NORMALIZE_TOOLS}
+
+    def setup(args):
+        os.environ["REWRITE_ROOT"] = str(Path(args.rewrite_root).resolve())
+    return Profile("normalize", "normalize_pass.md", tools, handlers, setup)
+
+PROFILES = {"php": _php_profile, "pdf": _pdf_profile, "rewrite": _rewrite_profile, "convert": _convert_profile, "normalize": _normalize_profile}
 
 # ------------------------------------------------------------------ loading
 def load_profiles(names, args) -> list[Profile]:
