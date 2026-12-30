@@ -30,7 +30,7 @@ PART_MAX = int(os.environ.get("REWRITE_PART_MAX", 2500))                 # chars
 PARTS_DIR = ".rewrite_parts"
 
 CONFIG_NAME, CHECKLIST_NAME = ".rewrite_config.json", "rewrite_checklist.md"
-STATE_NAME, BACKUP_DIR, SQL_NAME, TYPES_DIR = ".rewrite_state.json", ".rewrite_backup", "mysql.sql", "types"
+STATE_NAME, BACKUP_DIR, SQL_NAME, TYPES_DIR = ".rewrite_state.json", ".rewrite_backup", "mysql.sql", "mysql_types"
 
 CODE_EXT = {"ts": (".ts", ".tsx"), "js": (".js", ".jsx", ".mjs")}
 SCHEMA_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".json")
@@ -146,7 +146,7 @@ def _find_db_helper(root, cfg):
 
 # ------------------------------------------------------------------ init
 def rewrite_init(language, project_root, api_dir, schema_dir,
-                 types_alias="@/types", include_all=False):
+                 types_alias="@/mysql_types", include_all=False):
     """Create config + checklist. Safe to re-run: ticked items stay ticked."""
     language = (language or "").lower().strip()
     if language not in CODE_EXT:
@@ -520,9 +520,9 @@ def rewrite_next():
    place. Never expand, edit or delete them, or rewrite_save will reject the file.
 5. Call rewrite_save(file="{rel}", content=<the COMPLETE rewritten file>).
 6. Call rewrite_append_sql with CREATE TABLE for every table this file uses that is not in the list above.
-   Mapping: _id -> `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY; String -> VARCHAR(255)/TEXT;
+   Mapping: _id -> `id` CHAR(24) NOT NULL PRIMARY KEY; String -> VARCHAR(255)/TEXT;
    Number -> INT/BIGINT/DECIMAL(18,2); Boolean -> TINYINT(1); Date -> DATETIME;
-   ObjectId ref -> BIGINT UNSIGNED; Array/Mixed/nested object -> JSON; enum -> ENUM or VARCHAR;
+   ObjectId ref -> CHAR(24); Array/Mixed/nested object -> JSON; enum -> ENUM or VARCHAR;
    timestamps -> created_at/updated_at; ENGINE=InnoDB DEFAULT CHARSET=utf8mb4; snake_case table names.
 7. Call rewrite_done(file="{rel}"). It verifies the file and returns the NEXT file. Repeat from step 1.
 """
@@ -599,7 +599,7 @@ def rewrite_save(file, content):
 
 
 def rewrite_write_types(name, content, overwrite=False):
-    """Create types/<name>.ts (or .js) with exported types/interfaces."""
+    """Create mysql_types/<name>.ts (or .js) with exported mysql_types/interfaces."""
     root, cfg = _load()
     if not root:
         return NOT_INIT
@@ -711,7 +711,7 @@ def rewrite_skip(file, reason):
 # merge into the TOOLS dict used by handle_harmony():
 REWRITE_TOOLS = {
     "rewrite_init": lambda a: rewrite_init(a["language"], a["project_root"], a["api_dir"], a["schema_dir"],
-                                           a.get("types_alias", "@/types"), a.get("include_all", False)),
+                                           a.get("types_alias", "@/mysql_types"), a.get("include_all", False)),
     "rewrite_next": lambda a: rewrite_next(),
     "rewrite_status": lambda a: rewrite_status(),
     "rewrite_schema": lambda a: rewrite_schema(a.get("file", "")),
@@ -733,7 +733,7 @@ def main():
     i.add_argument("--root", required=True)
     i.add_argument("--api", required=True, help="e.g. src/app/api")
     i.add_argument("--schema", required=True, help="folder with the MongoDB schemas/models")
-    i.add_argument("--types-alias", default="@/types")
+    i.add_argument("--types-alias", default="@/mysql_types")
     i.add_argument("--include-all", action="store_true", help="list files even without MongoDB usage")
     sub.add_parser("status")
     sub.add_parser("next")

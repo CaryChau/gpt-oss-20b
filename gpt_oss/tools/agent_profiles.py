@@ -198,8 +198,33 @@ def _rewrite_profile() -> Profile:
         os.environ["REWRITE_ROOT"] = str(Path(args.rewrite_root).resolve())
     return Profile("rewrite", "rewrite_loop.md", tools, rw.REWRITE_TOOLS, setup)
 
+def _convert_profile() -> Profile:
+    from . import convert_loop_tool as cv
 
-PROFILES = {"php": _php_profile, "pdf": _pdf_profile, "rewrite": _rewrite_profile}
+    tools = [
+        _tool("convert_next", "Return the next file to convert with its source, DB helper shape, types and tables."),
+        _tool("convert_save",
+              "Overwrite the file with its COMPLETE converted version. Rejected if MongoDB code, SQL string "
+              "interpolation or a db import in a client file remains.",
+              {"file": _s("Path exactly as given by convert_next."),
+               "content": _s("The complete converted file."),
+               "assumptions": _s("Short bullet list of assumptions.")},
+              ["file", "content"]),
+        _tool("convert_create",
+              "Create a NEW server action, helper or type file (e.g. to move a query out of a client component).",
+              {"file": _s("Path under src/, e.g. src/app/actions/clients.js"),
+               "content": _s("Full file content.")},
+              ["file", "content"]),
+        _tool("convert_done", "Verify the saved file, tick it in the checklist and return the NEXT file.",
+              {"file": _s("The file just converted.")}, ["file"]),
+        _tool("convert_status", "Show progress."),
+    ]
+    def setup(args):
+        os.environ["CONVERT_ROOT"] = str(Path(args.convert_root).resolve())
+    return Profile("convert", "convert_rules.md", tools, cv.CONVERT_TOOLS, setup)
+
+
+PROFILES = {"php": _php_profile, "pdf": _pdf_profile, "rewrite": _rewrite_profile, "convert": _convert_profile}
 
 
 # ------------------------------------------------------------------ loading

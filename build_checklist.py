@@ -32,7 +32,7 @@ CONFIG_TEMPLATE = {
     "language": "js",
     "api_dir": "src/app/api",
     "schema_dir": "models",
-    "types_alias": "types",
+    "types_alias": "mysql_types",
 }
 
 
@@ -79,7 +79,7 @@ def main():
     ap.add_argument("--language", required=True, choices=["ts", "js"])
     ap.add_argument("--api", default="src/app/api", help="api folder relative to root")
     ap.add_argument("--schema", default="src/models", help="MongoDB schema folder (for --write-config)")
-    ap.add_argument("--types-alias", default="@/types")
+    ap.add_argument("--types-alias", default="@/mysql_types")
     ap.add_argument("--include-all", action="store_true",
                     help="list route files even if they show no MongoDB usage")
     ap.add_argument("--all-files", action="store_true",

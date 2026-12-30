@@ -564,6 +564,9 @@ if __name__ == "__main__":
 
     parser.add_argument("--pdf-root")
     parser.add_argument("--rewrite-root")
+    parser.add_argument("--convert-root")
+    
+
 
     args = parser.parse_args()
 
