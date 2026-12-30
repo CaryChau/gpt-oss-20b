@@ -285,13 +285,15 @@ def main(args):
             messages.append(user_message)
         else:
             # Tool or function call
-            if last_message.channel == "commentary" and last_message.recipient and last_message.recipient.startswith("functions."):
+            recipient = (last_message.recipient or "").strip()
+
+            if recipient.startswith("functions."):          # no channel condition
                 nudges = 0
-                tool_name = last_message.recipient.split(".", 1)[1]
+                tool_name = recipient.split(".", 1)[1]
                 result = [run_tool(profiles, last_message)]
-                if (tool_name in ("rewrite_done", "rewrite_part") and result[0].content[0].text.startswith(("checked off", "part ", "all "))):
-                    # file finished: drop all earlier files from context.
-                    # keep system + developer + first user message, then only this call and its result
+
+                if (tool_name in ("rewrite_done", "rewrite_part", "convert_done", "normalize_done")
+                        and result[0].content[0].text.startswith(("checked off", "part ", "all "))):
                     first_user = next(i for i, m in enumerate(messages) if m.author.role == Role.USER)
                     messages = messages[:first_user + 1] + [last_message] + result
                 else:
@@ -560,7 +562,7 @@ if __name__ == "__main__":
     )
 
     parser.add_argument("--profile", action="append", default=[],
-                help="php | pdf | rewrite (repeatable)")
+                help="php | pdf | rewrite (repeatable) | convert")
 
     parser.add_argument("--pdf-root")
     parser.add_argument("--rewrite-root")

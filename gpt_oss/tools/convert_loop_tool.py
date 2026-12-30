@@ -27,8 +27,9 @@ SKIP_DIRS = {"node_modules", ".git", ".next", "dist", "build", BACKUP_DIR}
 SCHEMA_MAX = 6000
 
 MONGO_RX = re.compile(
-    r"mongoose|mongodb|MongoClient|clientPromise|dbConnect|connectDB|connectToDatabase|ObjectId"
-    r"|new\s+Schema\b|@/models/|sanitizeMongooseObject|isValidObjectId", re.I)
+    r"mongoose|mongodb|MongoClient|clientPromise|dbConnect|connectDB|connectToDatabase"
+    r"|(?-i:\bObjectId\b)|(?-i:\bisValidObjectId\b)"
+    r"|new\s+Schema\b|@/models/|sanitizeMongooseObject", re.I)
 NEEDS_RX = re.compile(r"\bdb\.query\s*\(|@/lib/db")
 CLIENT_RX = re.compile(r"""\s*(?://[^\n]*\n\s*|/\*.*?\*/\s*)*["']use client["']""", re.S)
 DB_IMPORT_RX = re.compile(r"""from\s+['"]@/lib/db['"]|require\(\s*['"]@/lib/db['"]\s*\)""")
@@ -173,9 +174,10 @@ def _check(code, client_original):
     """-> (errors, warnings). Cheap deterministic rules from the conversion prompt."""
     bare = _strip_comments(code)
     errors, warns = [], []
-    if MONGO_RX.search(bare):
-        errors.append("MongoDB leftovers remain (mongoose, ObjectId, isValidObjectId, sanitizeMongooseObject, "
-                      "@/models/...). Replace them as the rules say.")
+    hits = [m.group(0) for m in MONGO_RX.finditer(bare)]
+    if hits:
+        errors.append("MongoDB leftovers remain: " + ", ".join(sorted(set(hits))[:5])
+                      + ". Replace or remove them as the rules say.")
     if INTERP_RX.search(code):
         errors.append("a SQL string is built with ${...}. Use ? placeholders and pass values in the params array.")
     if (client_original or _is_client(code)) and (DB_IMPORT_RX.search(code) or re.search(r"\bdb\.query\b", bare)):
@@ -185,6 +187,8 @@ def _check(code, client_original):
         warns.append("SELECT * is used without a JSDoc typedef imported from the mysql_types folder")
     if re.search(r"findOne|findById", code) and not re.search(r"LIMIT\s+1", code, re.I):
         warns.append("single-record lookup without LIMIT 1")
+    if re.search(r"\bdb\.query\b", bare) and not re.search(r"toClient|AS\s+_id", code):
+        warns.append("db.query results are not wrapped with toClient(); client components read _id")
     return errors, warns
 
 

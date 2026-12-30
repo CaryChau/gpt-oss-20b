@@ -345,6 +345,10 @@ def _chunk_prompt(root, cfg, rel, orig, header, route):
 
     n_lines = parts[k - 1].count("\n") + 1
 
+    norm = cfg.get("normalize", {})
+    norm_txt = ("\n".join(f"- {k} -> table {v}" for k, v in norm.items())
+                or "(none: use JSON for nested data unless the rule above applies)")
+
     return f"""{header}
 {"ROUTE: " + route if route else ""}
 Part {k} of {total}: a short section of about {n_lines} lines. Translate it mechanically.
@@ -360,6 +364,7 @@ Part {k} of {total}: a short section of about {n_lines} lines. Translate it mech
 - Existing type files in {TYPES_DIR}/: {", ".join(types_files) or "none"}
 - Tables already in {SQL_NAME}: {", ".join(_existing_tables(root)) or "none"}
 - Types are imported from "{alias}/<file_name>"
+- Normalized tables (use exactly these): {norm_txt}
 
 ## Rules for this part
 1. Rewrite ONLY this part: MongoDB calls -> MySQL queries with `?` placeholders. Keep everything else, including
@@ -484,7 +489,9 @@ def rewrite_next():
         schema_blocks.append(f"### {_rel(root, p)}\n{_fence(txt[:SCHEMA_MAX_CHARS] + cut, p.suffix.lstrip('.'))}")
     types_files = sorted(p.name for p in (root / TYPES_DIR).glob("*") if p.is_file())
     tables = _existing_tables(root)
-
+    norm = cfg.get("normalize", {})
+    norm_txt = ("\n".join(f"- {k} -> table {v}" for k, v in norm.items())
+                or "(none: use JSON for nested data unless the rule above applies)")
     if lang == "ts":
         type_rule = (f'3. Import the types you need: `import type {{ X }} from "{alias}/<file_name>"`. '
                      f"Reuse existing files in {TYPES_DIR}/ when the entity already has one; "
@@ -509,13 +516,15 @@ def rewrite_next():
 - DB helper: {helper or "NOT FOUND"} (read it first to learn its exports: query/execute/pool)
 - Existing type files in {TYPES_DIR}/: {", ".join(types_files) or "none"}
 - Tables already in {SQL_NAME}: {", ".join(tables) or "none"}
+- Normalized tables (use exactly these): {norm_txt}
 
 ## Do these steps in order
 1. Remove every MongoDB/mongoose caller (imports, connect calls, models, ObjectId).
 2. Add `import db from "@/lib/db"`.
 {type_rule}
 4. Rewrite each data query as MySQL with parameterised `?` placeholders (never string concatenation).
-   Keep the HTTP response shape unchanged (alias columns, e.g. `id AS _id`, if clients expect old names).
+   Keep the HTTP response shape unchanged (Rows that go into a JSON response or are returned to a component must be wrapped:
+   import {{toClient}} from "@/lib/mongoCompat"; NextResponse.json(toClient(rows)). Do not alias id AS _id.).
    Lines like /*__KEEP_n__*/ stand for protected markup. Copy each one unchanged, on its own line, in the same
    place. Never expand, edit or delete them, or rewrite_save will reject the file.
 5. Call rewrite_save(file="{rel}", content=<the COMPLETE rewritten file>).
@@ -524,6 +533,14 @@ def rewrite_next():
    Number -> INT/BIGINT/DECIMAL(18,2); Boolean -> TINYINT(1); Date -> DATETIME;
    ObjectId ref -> CHAR(24); Array/Mixed/nested object -> JSON; enum -> ENUM or VARCHAR;
    timestamps -> created_at/updated_at; ENGINE=InnoDB DEFAULT CHARSET=utf8mb4; snake_case table names.
+   Nested data: a small fixed object (name {{english, chinese}}, address) -> JSON column.
+   An array of sub-documents that have their own _id, are updated one by one, are filtered or joined,
+   or can grow without limit (productVariants, warehouseInventory, order items) -> a CHILD TABLE:
+   `id` CHAR(24) PK, `<parent>Id` CHAR(24) NOT NULL (index it), the sub-document fields as columns.
+   Use the table names from the "Normalized tables" list below when the entity is listed there.
+   When you read a parent that has a child table, load the children (JOIN or a second query with
+   WHERE `<parent>Id` = ?) and rebuild the same nested shape the API returned before.
+   When you write the parent, write the children too (delete + insert, or update by id).
 7. Call rewrite_done(file="{rel}"). It verifies the file and returns the NEXT file. Repeat from step 1.
 """
 

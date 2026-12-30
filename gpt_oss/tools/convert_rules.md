@@ -55,6 +55,11 @@ Always send the COMPLETE file to convert_save, never a diff or a "..." placehold
    - Guard JSON/TEXT columns with a parse helper if raw strings can be returned by `mysql2`.
    - Replace `sanitizeMongooseObject(...)` with plain object/row shaping or explicit column selection.
 
+6b. **Client-facing data**
+   - Data passed to a client component, returned from a server action or sent as JSON must go through
+     toClient(...) from "@/lib/mongoCompat" (plain objects, id -> _id, Date -> ISO string).
+   - Do not alias `id AS _id` in the query.
+
 7. **Output**
    - convert_save(content=...) carries the converted code only.
    - convert_save(assumptions=...) carries the short bullet list (table/column names, @/mysql_types/* paths,
