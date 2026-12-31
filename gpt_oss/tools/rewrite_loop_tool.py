@@ -1283,7 +1283,7 @@ def main():
         root = Path(a.root).resolve()
         cfg = json.loads((root / CONFIG_NAME).read_text(encoding="utf-8"))
         n = 0
-        for p in sorted((root / TYPES_DIR(cfg)).glob("*.js")):
+        for p in sorted((root / TYPES_DIR).glob("*.js")):
             txt = p.read_text(encoding="utf-8")
             new, err = _fix_types_style(txt, "js")
             if err:
