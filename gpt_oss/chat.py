@@ -25,7 +25,8 @@ from gpt_oss.tools import apply_patch
 from gpt_oss.tools.simple_browser import SimpleBrowserTool
 from gpt_oss.tools.simple_browser.backend import ExaBackend, YouComBackend
 from gpt_oss.tools.python_docker.docker_tool import PythonTool
-from gpt_oss.tools import rewrite_loop_tool
+from gpt_oss.tools import rewrite_loop_tool, convert_loop_tool
+
 
 from openai_harmony import (
     Author,
@@ -253,14 +254,18 @@ def main(args):
 
     # Print the system message and the user message start
     MESSAGE_PADDING = 12
-    rewrite_active = "rewrite" in profile_names
+    NEXT_TASK = {"rewrite": rewrite_loop_tool.rewrite_next,
+                     "normalize": rewrite_loop_tool.normalize_next,
+                     "convert": convert_loop_tool.convert_next}
+    active = next((p for p in profile_names if p in NEXT_TASK), None)
     MAX_NUDGES = 3
     nudges = 0
     while True:
         last_message = messages[-1]
+        nudged = False
         if last_message.recipient is None:
-            if (rewrite_active and last_message.author.role == Role.ASSISTANT and last_message.channel == "final"):
-                task = rewrite_loop_tool.rewrite_next()
+            if (active and last_message.author.role == Role.ASSISTANT and last_message.channel == "final"):
+                task = NEXT_TASK[active]()
                 if not task.startswith("ALL DONE") and nudges < MAX_NUDGES:
                     nudges += 1
                     # drop the refusal (everything after the last tool result)
@@ -273,16 +278,17 @@ def main(args):
                         "tool call for the task below.\n\n" + task))
                     print(termcolor.colored(
                         f"[auto-continue {nudges}/{MAX_NUDGES}]", "yellow"), flush=True)
-                    continue
-            if args.raw:
-                print(user_message_start, end="", flush=True)
-                user_message = get_user_input()
-                print(user_message_end, flush=True, end="")
-            else:
-                print(termcolor.colored("User:".ljust(MESSAGE_PADDING), "red"), flush=True)
-                user_message = get_user_input()
-            user_message = Message.from_role_and_content(Role.USER, user_message)
-            messages.append(user_message)
+                    nudged = True
+            if not nudged:
+                if args.raw:
+                    print(user_message_start, end="", flush=True)
+                    user_message = get_user_input()
+                    print(user_message_end, flush=True, end="")
+                else:
+                    print(termcolor.colored("User:".ljust(MESSAGE_PADDING), "red"), flush=True)
+                    user_message = get_user_input()
+                user_message = Message.from_role_and_content(Role.USER, user_message)
+                messages.append(user_message)
         else:
             # Tool or function call
             recipient = (last_message.recipient or "").strip()

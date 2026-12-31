@@ -298,8 +298,14 @@ def run_tool(profiles: list[Profile], call: Message) -> Message:
     """Take an assistant message addressed to functions.<name>; return the tool reply message."""
     name = (call.recipient or "").split(".", 1)[-1]
     if name in BLOCKED_TOOLS:
-        result = ("ERROR: no such tool. Files cannot be skipped. Rewrite the part you were given "
-                  "and call rewrite_part (or rewrite_save).")
+        task = ""
+        try:
+            from . import rewrite_loop_tool as rw
+            task = "\n\n" + rw.rewrite_next()
+        except Exception:
+            pass
+        result = ("ERROR: no such tool. Files cannot be skipped. Do the task below now: it is small. "
+                  "Your next call is the save tool named in its steps." + task)
         return (Message.from_author_and_content(Author.new(Role.TOOL, f"functions.{name}"), result)
                 .with_recipient("assistant")
                 .with_channel(call.channel or "commentary"))
