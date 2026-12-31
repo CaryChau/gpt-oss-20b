@@ -920,7 +920,7 @@ def rewrite_next():
         type_rule = (f'3. JavaScript has no type imports. Use JSDoc: `/** @typedef {{import("{alias}/<file_name>").X}} X */`. '
                      f"Reuse existing files in {TYPES_DIR}/ when the entity already has one; otherwise create "
                      f"{TYPES_DIR}/<file_name>.js with rewrite_write_types (JSDoc @typedef per row/payload, end with `export {{}};`)."
-                     f"Type file example (JavaScript, JSDoc only, never `export type` or `interface`):
+                     f"""Type file example (JavaScript, JSDoc only, never `export type` or `interface`):
                             /**
                             * @typedef {{Object}} ProductRow
                             * @property {{string}} id
@@ -928,7 +928,7 @@ def rewrite_next():
                             * @property {{string | null}} [itemInfo]
                             */
                             export {{}};
-                        One typedef per table row (NameRow) and one per input body (NamePayload).")
+                        One typedef per table row (NameRow) and one per input body (NamePayload).""")
 
     n_done = sum(1 for d, _ in items if d)
     return f"""NEXT FILE ({n_done + 1}/{len(items)}): {rel}
