@@ -7,7 +7,7 @@ one file at a time. State lives in the project root:
   .rewrite_config.json   - language, folders, alias
   .rewrite_state.json    - per-file progress (saved / types / tables)
   .rewrite_backup/       - original copy of every file before it is overwritten
-  types/                 - generated type/interface files
+  types/                 - generated row type (JSDoc @typedef in JS projects) files
   mysql.sql              - appended CREATE TABLE statements
 
 Setup (human, once):
@@ -22,6 +22,10 @@ normalize:
 python -m gpt_oss.tools.rewrite_loop_tool normalize --root D:\admin_Echargelink products.productVariants=product_variants:productId productVariants.warehouseInventory=product_warehouse_inventory:productVariantId
 python -m gpt_oss.tools.rewrite_loop_tool normalize-build --root D:\admin_Echargelink
 python -m gpt_oss.chat --profile normalize --rewrite-root
+"""
+"""
+jsDoc
+python -m gpt_oss.tools.rewrite_loop_tool fix-types --root D:\eshopadmin2024
 """
 import argparse
 import json
@@ -915,7 +919,16 @@ def rewrite_next():
     else:
         type_rule = (f'3. JavaScript has no type imports. Use JSDoc: `/** @typedef {{import("{alias}/<file_name>").X}} X */`. '
                      f"Reuse existing files in {TYPES_DIR}/ when the entity already has one; otherwise create "
-                     f"{TYPES_DIR}/<file_name>.js with rewrite_write_types (JSDoc @typedef per row/payload, end with `export {{}};`).")
+                     f"{TYPES_DIR}/<file_name>.js with rewrite_write_types (JSDoc @typedef per row/payload, end with `export {{}};`)."
+                     f"Type file example (JavaScript, JSDoc only, never `export type` or `interface`):
+                            /**
+                            * @typedef {{Object}} ProductRow
+                            * @property {{string}} id
+                            * @property {{number}} price
+                            * @property {{string | null}} [itemInfo]
+                            */
+                            export {{}};
+                        One typedef per table row (NameRow) and one per input body (NamePayload).")
 
     n_done = sum(1 for d, _ in items if d)
     return f"""NEXT FILE ({n_done + 1}/{len(items)}): {rel}
@@ -1042,6 +1055,70 @@ def rewrite_save(file, content):
         warn.append('missing `import db from "@/lib/db"`')
     return f"saved {rel}" + (f"\nWARNING: {'; '.join(warn)}. Fix and save again before rewrite_done." if warn else "")
 
+def _ts_to_jsdoc(text):
+    """Convert `export type X = {...}` / `export interface X {...}` into JSDoc typedefs. -> (text, ok)"""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"(^|[^:])//[^\n]*", r"\1", text)
+    pat = re.compile(r"export\s+(?:type|interface)\s+(\w+)\s*=?\s*\{")
+    out, pos = [], 0
+    for m in pat.finditer(text):
+        if m.start() < pos:
+            continue
+        depth, j = 1, m.end()
+        while j < len(text) and depth:
+            depth += (text[j] == "{") - (text[j] == "}")
+            j += 1
+        if depth:
+            return text, False
+        pos = j
+        props, d, cur = [], 0, ""
+        for ch in text[m.end():j - 1]:
+            if ch in "{[(<":
+                d += 1
+            elif ch in "}])>":
+                d -= 1
+            if ch in ";,\n" and d == 0:
+                props.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        props.append(cur)
+        lines = [f"/**\n * @typedef {{Object}} {m.group(1)}"]
+        for p in props:
+            if not p.strip():
+                continue
+            mm = re.match(r"\s*(?:readonly\s+)?(\w+)(\?)?\s*:\s*(.+?)\s*$", p, re.S)
+            if not mm:
+                return text, False
+            typ = re.sub(r"\s+", " ", mm.group(3))
+            name = f"[{mm.group(1)}]" if mm.group(2) else mm.group(1)
+            lines.append(f" * @property {{{typ}}} {name}")
+        out.append("\n".join(lines) + "\n */")
+    rest = pat.sub("", text) if not out else text
+    if not out or re.search(r"export\s+(?:type|interface)\b", text[pos:]):
+        return text, False
+    return "\n\n".join(out) + "\n\nexport {};\n", True
+
+
+def _fix_types_style(content, lang):
+    """-> (content, error). JS projects get JSDoc, TS projects get interfaces."""
+    ts_style = re.search(r"^\s*export\s+(?:type|interface)\b", content, re.M)
+    jsdoc = re.search(r"@typedef|@property", content)
+    if lang == "js":
+        if ts_style:
+            new, ok = _ts_to_jsdoc(content)
+            if not ok:
+                return content, ("ERROR: this is a JavaScript project. Write JSDoc, not TypeScript: "
+                                 "/** @typedef {Object} ProductRow  then one `@property {string} id` line per "
+                                 "column */ and end the file with `export {};`")
+            content = new
+        if "@typedef" not in content:
+            return content, "ERROR: a JS type file needs `@typedef {Object} Name` and `@property` lines"
+        if not re.search(r"^\s*export\s*\{\s*\}\s*;?\s*$", content, re.M):
+            content = content.rstrip() + "\n\nexport {};\n"
+    elif jsdoc:
+        return content, "ERROR: this is a TypeScript project. Use `export interface Name { field: type; }`"
+    return content, None
 
 def rewrite_write_types(name, content, overwrite=False):
     """Create mysql_types/<name>.ts (or .js) with exported mysql_types/interfaces."""
@@ -1049,10 +1126,13 @@ def rewrite_write_types(name, content, overwrite=False):
     if not root:
         return NOT_INIT
     name = re.sub(r"\.(ts|js)$", "", (name or "").strip())
+    content, err = _fix_types_style(content, cfg["language"])
+    if err:
+        return err
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         return "ERROR: name must be letters, digits, _ or - only (no path, no extension)"
     if "export" not in (content or ""):
-        return "ERROR: content must export at least one type/interface"
+        return "ERROR: content must export at least one row type (JSDoc @typedef in JS projects)"
     target = root / TYPES_DIR / f"{name}{CODE_EXT[cfg['language']][0].replace('x', '')}"
     if target.exists() and not overwrite:
         return (f"ERROR: {_rel(root, target)} already exists. Import it instead, "
@@ -1188,6 +1268,8 @@ def main():
     n.add_argument("rules", nargs="+")
     b = sub.add_parser("normalize-build")
     b.add_argument("--root", required=True)
+    f = sub.add_parser("fix-types")
+    f.add_argument("--root", required=True)
     a = ap.parse_args()
     if a.cmd == "init":
         os.environ["REWRITE_ROOT"] = str(Path(a.root).resolve())
@@ -1197,6 +1279,19 @@ def main():
     elif a.cmd in ("normalize", "normalize-build"):
         os.environ["REWRITE_ROOT"] = str(Path(a.root).resolve())
         print(_set_normalize(Path(a.root).resolve(), a.rules) if a.cmd == "normalize" else normalize_build())
+    elif a.cmd == "fix-types":
+        root = Path(a.root).resolve()
+        cfg = json.loads((root / CONFIG_NAME).read_text(encoding="utf-8"))
+        n = 0
+        for p in sorted((root / _types_dir(cfg)).glob("*.js")):
+            txt = p.read_text(encoding="utf-8")
+            new, err = _fix_types_style(txt, "js")
+            if err:
+                print(f"{p.name}: {err}")
+            elif new != txt:
+                p.write_text(new, encoding="utf-8", newline="\n")
+                n += 1
+        print(f"fixed {n} file(s)")
     else:
         print(rewrite_next())
 
