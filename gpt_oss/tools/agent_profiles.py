@@ -193,10 +193,16 @@ def _rewrite_profile() -> Profile:
         "part": _i("Part number shown by rewrite_next."),
         "content": _s("The complete rewritten part only.")},
         ["file", "part", "content"]),
+        _tool("normalize_write_lib",
+        "Save the shared child spec (array of field/table/fk/children) once in src/lib. Never overwrites.",
+        {"name": _s("e.g. productsChildren"), "content": _s("File content: exports the spec array.")},
+        ["name", "content"]),
     ]
+    handlers = {**rw.REWRITE_TOOLS,
+            "normalize_write_lib": rw.NORMALIZE_TOOLS["normalize_write_lib"]}
     def setup(args):
         os.environ["REWRITE_ROOT"] = str(Path(args.rewrite_root).resolve())
-    return Profile("rewrite", "rewrite_loop.md", tools, rw.REWRITE_TOOLS, setup)
+    return Profile("rewrite", "rewrite_loop.md", tools, handlers, setup)
 
 def _convert_profile() -> Profile:
     from . import convert_loop_tool as cv
@@ -244,6 +250,10 @@ def _normalize_profile() -> Profile:
               {"file": _s("The file just saved.")}, ["file"]),
         _tool("rewrite_schema", "List the MongoDB schema folder, or read one schema file.",
               {"file": _s("Optional schema file path.")}),
+        _tool("normalize_write_lib",
+              "Save the shared child spec (array of field/table/fk/children) once in src/lib. Never overwrites.",
+              {"name": _s("e.g. productsChildren"), "content": _s("File content: exports the spec array.")},
+              ["name", "content"]),
     ]
     handlers = {**{k: rw.REWRITE_TOOLS[k] for k in ("rewrite_append_sql", "rewrite_schema")},
                 **rw.NORMALIZE_TOOLS}
@@ -300,13 +310,16 @@ def run_tool(profiles: list[Profile], call: Message) -> Message:
         else:
             # raw = (call.content[0].text or "{}").strip()
             args = parse_tool_args(call.content[0].text)
+            if not isinstance(args, dict):
+                args = {}
             result = str(handlers[name](args))
     except json.JSONDecodeError as e:
         result = f"ERROR: arguments are not valid JSON: {e}"
     except KeyError as e:
         result = f"ERROR: missing required argument {e}"
     except Exception as e:
-        result = f"ERROR: {e}"
+        result = (f"ERROR: tool {name} failed inside the tool, not because of your call "
+                  f"({type(e).__name__}: {e}). Do not change the call format; tell the user.")
     return (Message.from_author_and_content(Author.new(Role.TOOL, f"functions.{name}"), result)
         .with_recipient("assistant")
         .with_channel(call.channel or "commentary"))

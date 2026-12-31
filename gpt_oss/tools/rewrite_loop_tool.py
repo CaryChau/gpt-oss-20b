@@ -11,10 +11,17 @@ one file at a time. State lives in the project root:
   mysql.sql              - appended CREATE TABLE statements
 
 Setup (human, once):
-  python rewrite_loop_tool.py init --language js --root D:\\inandin\admin_echargelink \\
+  python rewrite_loop_tool.py init --language js --root D:\\admin_echargelink \\
          --api src/app/api --schema src/models
 Then the LLM calls the tools below (also usable as CLI: status / next).
 Root is found via env REWRITE_ROOT or by searching upward from the cwd.
+"""
+
+"""
+normalize:
+python -m gpt_oss.tools.rewrite_loop_tool normalize --root D:\admin_Echargelink products.productVariants=product_variants:productId productVariants.warehouseInventory=product_warehouse_inventory:productVariantId
+python -m gpt_oss.tools.rewrite_loop_tool normalize-build --root D:\admin_Echargelink
+python -m gpt_oss.chat --profile normalize --rewrite-root
 """
 import argparse
 import json
@@ -30,7 +37,7 @@ PART_MAX = int(os.environ.get("REWRITE_PART_MAX", 2500))                 # chars
 PARTS_DIR = ".rewrite_parts"
 
 CONFIG_NAME, CHECKLIST_NAME = ".rewrite_config.json", "rewrite_checklist.md"
-STATE_NAME, BACKUP_DIR, SQL_NAME, TYPES_DIR = ".rewrite_state.json", ".rewrite_backup", "mysql.sql", "mysql_types"
+STATE_NAME, BACKUP_DIR, SQL_NAME, TYPES_DIR = ".rewrite_state.json", ".rewrite_backup", "mysql.sql", "src/mysql_types"
 
 CODE_EXT = {"ts": (".ts", ".tsx"), "js": (".js", ".jsx", ".mjs")}
 SCHEMA_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".json")
@@ -49,9 +56,72 @@ PROTECT_MIN = int(os.environ.get("REWRITE_PROTECT_MIN", 400))   # min chars of m
 KEEP_RX = re.compile(r"/\*\s*__KEEP_(\d+)__\s*\*/")
 JSX_OPEN_RX = re.compile(r"\(\s*(?=<[A-Za-z>])")                # "(" directly followed by JSX
 
+# ------------------------------------------------------------------ type cast
+def _type_props(root, cfg, source):
+    out = []
+    for p in (root / TYPES_DIR).glob("*"):
+        if p.is_file() and re.search(rf"\b{re.escape(p.stem)}\b", source, re.I):
+            out.append(f"### {p.name}\n{_fence(p.read_text(encoding='utf-8', errors='replace')[:3000], p.suffix.lstrip('.'))}")
+    return "\n".join(out) or "(no type file matched; create one with rewrite_write_types first)"
+
+SEL_ASSIGN_RX = re.compile(r"\b(?:const|let)\s+\[\s*(\w+)\s*\]\s*=\s*await\s+db\.query\(\s*[`\"']\s*SELECT\b", re.I)
+
+
+def _cast_errors(code, is_ts):
+    bare = _strip_comments(code)
+    errs = []
+    for name in SEL_ASSIGN_RX.findall(bare):
+        if is_ts:
+            ok = re.search(rf"\b{name}\s+as\s+\w+", bare) or re.search(rf"\b{name}\s*\)\s*as\s+\w+", bare)
+        else:
+            ok = re.search(rf"@type\s*\{{[^}}]*\}}\s*\*/\s*\(\s*{name}\b", code)
+        if not ok:
+            errs.append(f"`{name}` holds SELECT rows but is never cast to a row type. "
+                        + ("Use `const x = " + name + " as Row[];`" if is_ts else
+                           "Use `const x = /** @type {Row[]} */ (" + name + ");`") + " and use x afterwards.")
+    
+    if not is_ts:
+        for t, alias in re.findall(r"@typedef\s*\{import\([^)]*\)\.(\w+)\}\s+(\w+)", code):
+            if not re.search(rf"@type\s*\{{[^}}]*\b{alias}\b", code):
+                errs.append(f"typedef `{alias}` is declared but never used in a cast")
+    return errs
+
 # ------------------------------------------------------------------ normalize (second pass)
 NORM_CHECKLIST, NORM_BACKUP = "normalize_checklist.md", ".rewrite_backup_norm"
 
+def _top_parent(rules, r):
+    fields = {x["field"]: x for x in rules}
+    seen = set()
+    while r["parent"] in fields and r["parent"] not in seen:
+        seen.add(r["parent"])
+        r = fields[r["parent"]]
+    return r["parent"]
+
+
+def _spec_path(cfg, top):
+    ext = ".ts" if cfg["language"] == "ts" else ".js"
+    return f"src/lib/{top}Children{ext}"
+
+
+def normalize_write_lib(name, content):
+    """Save a shared child-spec file in src/lib. Never overwrites."""
+    root, cfg = _load()
+    if not root:
+        return NOT_INIT
+    if not re.fullmatch(r"[a-z]\w*Children", name or ""):
+        return "ERROR: name must look like productsChildren (letters, digits, ending in Children)"
+    rel = _spec_path(cfg, name[:-len("Children")])
+    target = root / rel
+    if target.exists():
+        return f"ERROR: {rel} already exists. Import it instead."
+    if "export" not in (content or "") or "withChildren" in content:
+        return "ERROR: the file must export the spec array only (no withChildren call)"
+    bad = [r for r in _rules(cfg) if r["table"] in content and r["fk"] not in content]
+    if bad:
+        return "ERROR: every spec entry needs its fk. Missing for: " + ", ".join(r["table"] for r in bad)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8", newline="\n")
+    return f"created {rel}  (import path: @/lib/{name})"
 
 def _snake(s):
     return re.sub(r"(?<!^)(?=[A-Z])", "_", s).lower()
@@ -86,20 +156,21 @@ def _set_normalize(root, specs):
 
 def _rules(cfg):
     raw = cfg.get("normalize") or {}
-    by_field = {p.split(".")[1]: r["table"] for p, r in raw.items()}
-    out = []
+    norm = {}
     for path, r in raw.items():
+        if isinstance(r, str):                 # old format: "parent.field": "child_table"
+            r = {"table": r}
+        if not isinstance(r, dict) or "table" not in r or not re.fullmatch(r"\w+\.\w+", path):
+            continue                           # ignore malformed entries instead of crashing
+        norm[path] = r
+    by_field = {p.split(".")[1]: r["table"] for p, r in norm.items()}
+    out = []
+    for path, r in norm.items():
         parent, field = path.split(".")
         out.append({"path": path, "parent": parent, "field": field, "table": r["table"],
                     "parentTable": r.get("parentTable") or by_field.get(parent) or _snake(parent),
                     "fk": r.get("foreignKey") or (parent[0].lower() + parent[1:]).rstrip("s") + "Id"})
     return out
-
-
-def _norm_lines(cfg):
-    """Used by rewrite_next (first pass) so new files are normalized from the start."""
-    return "\n".join(f"- {r['path']} -> table {r['table']} (foreign key {r['fk']} -> {r['parentTable']}.id)"
-                     for r in _rules(cfg)) or "(none: use JSON for nested data unless the rule above applies)"
 
 
 def _table_block(root, table):
@@ -198,6 +269,28 @@ def normalize_next():
         schema.append(f"### {_rel(root, p)}\n{_fence(txt[:4000], p.suffix.lstrip('.'))}")
     lang = cfg["language"]
     n_done = sum(1 for d, _, _ in items if d)
+    allr = _rules(cfg)
+    tops = sorted({_top_parent(allr, r) for r in mine})
+    spec_lines = []
+    for top in tops:
+        rel_spec = _spec_path(cfg, top)
+        f = root / rel_spec
+        if f.is_file():
+            spec_lines.append(f"- `{top}Children` EXISTS at @/lib/{top}Children. Import it, do not redefine it:\n"
+                              + _fence(f.read_text(encoding='utf-8')[:2500], lang))
+        else:
+            group = [r for r in allr if _top_parent(allr, r) == top]
+            spec_lines.append(f"- `{top}Children` does NOT exist. Create it FIRST with normalize_write_lib "
+                              f"(name=\"{top}Children\"). It exports the spec for ALL these rules, nested ones "
+                              "inside `children`:\n" + "\n".join(
+                                  f"    {r['path']} -> table {r['table']}, fk {r['fk']}" for r in group))
+    spec_txt = "\n".join(spec_lines)
+    shared = {}
+    for r in allr:
+        shared.setdefault(r["table"], []).append(r)
+    shared_txt = "\n".join(
+        f"- `{t}`: " + ", ".join(f"`{x['fk']}` -> `{x['parentTable']}`.`id` ({x['path']})" for x in rs)
+        for t, rs in shared.items() if any(x in mine for x in rs)) or "(none)"
 
     return f"""NORMALIZE ({n_done + 1}/{len(items)}): {rel}
 This file was already rewritten to MySQL, but it still keeps these nested fields in a JSON column.
@@ -208,18 +301,28 @@ Change it to use the child tables.
 
 ## Rules for this file
 {chr(10).join(blocks)}
+## Tables shared by several rules
+{shared_txt}
+## Shared child spec
+{spec_txt}
 ## MongoDB schema (field names and types of the sub-documents)
 {chr(10).join(schema) if schema else "(none matched; call rewrite_schema)"}
 
 ## Steps
-1. For every child table that is NOT CREATED YET, call rewrite_append_sql with its CREATE TABLE: `id` CHAR(24)
-   NOT NULL PRIMARY KEY, the foreign key column CHAR(24) NOT NULL with an INDEX and a FOREIGN KEY to the parent `id`
-   ON DELETE CASCADE, then one column per field of the sub-document with the ORIGINAL names (camelCase stays
-   camelCase). Nested objects inside it stay JSON. ENGINE=InnoDB DEFAULT CHARSET=utf8mb4.
+1. For every child table that is NOT CREATED YET, call rewrite_append_sql with its CREATE TABLE:
+   - `id` CHAR(24) NOT NULL PRIMARY KEY (the sub-document's _id, or a generated 24-hex id).
+   - `position` INT NOT NULL DEFAULT 0. Children are written in array order, position = array index.
+   - One foreign key column CHAR(24) per rule listed under "Tables shared by several rules" below, each with an
+     INDEX and a FOREIGN KEY to the parent `id` ON DELETE CASCADE. Make them NOT NULL when only one rule uses
+     the table, and NULL when several rules share it (a row belongs to one parent only).
+   - One column per field of the sub-document with the ORIGINAL names (camelCase stays camelCase), using the
+     usual mapping: String VARCHAR(255)/TEXT, Number INT/DECIMAL(18,2), Boolean TINYINT(1), Date DATETIME,
+     ObjectId CHAR(24), nested object or array JSON.
+   - ENGINE=InnoDB DEFAULT CHARSET=utf8mb4. The parent table must already be in mysql.sql.
 2. For every parent column still present, call normalize_drop_column(table, column).
 3. Rewrite the queries in this file:
-   - reads: load the children (JOIN, or a second query WHERE foreign key = ?) and rebuild the same nested array
-     under the original field name, so the response shape does not change;
+    - reads: do NOT JOIN. Load the parents, then call withChildren(db, <parents>, <top>Children) with the shared spec
+     from "@/lib/<top>Children" (see "Shared child spec"). Never write the spec inline in a route.
    - inserts/updates of the parent: stop writing the JSON column; write the children (insert, update by id, or
      delete + insert). Sub-documents without an id get one: crypto.randomBytes(12).toString("hex");
    - deletes of the parent: delete its children too;
@@ -254,6 +357,10 @@ def normalize_save(file, content):
             errors.append(f"never queries the child table `{r['table']}`")
         if re.search(r"JSON_\w+\(\s*[`\"']?" + re.escape(r["field"]) + r"\b", bare):
             errors.append(f"still applies JSON_* functions to the column `{r['field']}`")
+    if "withChildren(" in bare:
+        for top in {_top_parent(_rules(cfg), rules[p]) for p in items[rel].split(",") if p in rules}:
+            if (root / _spec_path(cfg, top)).is_file() and f"{top}Children" not in bare:
+                errors.append(f"use the shared spec `{top}Children` from @/lib/{top}Children, not an inline list")
     hits = sorted({m.group(0) for m in MONGO_RX.finditer(bare)})
     if hits:
         errors.append("MongoDB leftovers: " + ", ".join(hits[:5]))
@@ -318,6 +425,11 @@ def normalize_done(file):
         if _has_column(_table_block(root, r["parentTable"]), r["field"]):
             errors.append(f"`{r['parentTable']}`.`{r['field']}` is still a column: "
                           f'call normalize_drop_column(table="{r["parentTable"]}", column="{r["field"]}")')
+        cb = _table_block(root, r["table"])
+        if cb is not None and not _has_column(cb, r["fk"]):
+            errors.append(f"child table `{r['table']}` has no column `{r['fk']}`")
+        if cb is not None and not _has_column(cb, "position"):
+            errors.append(f"child table `{r['table']}` has no column `position`")
     if errors:
         return f"NOT DONE: {rel}\n- " + "\n- ".join(errors)
     _write_norm(root, [(d or p == rel, p, m) for d, p, m in items])
@@ -329,6 +441,7 @@ NORMALIZE_TOOLS = {
     "normalize_save": lambda a: normalize_save(a["file"], a["content"]),
     "normalize_drop_column": lambda a: normalize_drop_column(a["table"], a["column"]),
     "normalize_done": lambda a: normalize_done(a["file"]),
+    "normalize_write_lib": lambda a: normalize_write_lib(a["name"], a["content"]),
 }
 
 # ------------------------------------------------------------------ plumbing
@@ -634,10 +747,6 @@ def _chunk_prompt(root, cfg, rel, orig, header, route):
 
     n_lines = parts[k - 1].count("\n") + 1
 
-    norm = cfg.get("normalize", {})
-    norm_txt = ("\n".join(f"- {k} -> table {v}" for k, v in norm.items())
-                or "(none: use JSON for nested data unless the rule above applies)")
-
     return f"""{header}
 {"ROUTE: " + route if route else ""}
 Part {k} of {total}: a short section of about {n_lines} lines. Translate it mechanically.
@@ -653,11 +762,20 @@ Part {k} of {total}: a short section of about {n_lines} lines. Translate it mech
 - Existing type files in {TYPES_DIR}/: {", ".join(types_files) or "none"}
 - Tables already in {SQL_NAME}: {", ".join(_existing_tables(root)) or "none"}
 - Types are imported from "{alias}/<file_name>"
-- Normalized tables (use exactly these): {norm_txt}
+{_norm_for_source(root, cfg, orig)}
 
 ## Rules for this part
 1. Rewrite ONLY this part: MongoDB calls -> MySQL queries with `?` placeholders. Keep everything else, including
    logic, HTTP status codes and response shapes, exactly as in the source.
+   Keep field names exactly as in the source (aboutUs stays aboutUs in every query). Wrap column names in backticks.
+   Every SELECT result is cast to its row type. Keep the variable name the source already uses (jobs, order ...);
+   the raw rows get a temporary name:
+     const [jobRows] = await db.query("SELECT * FROM jobs WHERE `client` = ?", [client]);
+     const jobs = /** @type {{JobRow[]}} */ (jobRows);
+   One row (add LIMIT 1): const order = /** @type {{OrderRow | undefined}} */ (orderRows[0]);
+   The typedef lines (/** @typedef {{import("{alias}/<file_name>").JobRow}} JobRow */) belong to part 1 only.
+   If this part is not part 1, use the row type names shown in part 1 above and do not repeat the typedef.
+   Column names in the SQL must be the property names of the type.
 2. The part may start or end in the middle of a function. Keep braces and structure exactly as in the source so
    the parts join into valid code. Never close or open anything the source does not.
 3. Lines like /*__KEEP_n__*/ stand for protected markup. Copy each one unchanged, on its own line, in the same
@@ -735,6 +853,16 @@ def _fence(code, lang):
 def _pending(root, items):
     return [p for d, p in items if not d], {}
     
+def _norm_for_source(root, cfg, source):
+    rs = [r for r in _rules(cfg) if re.search(rf"\b{re.escape(r['field'])}\b", source)]
+    if not rs:
+        return ""
+    top = sorted({_top_parent(_rules(cfg), r) for r in rs})
+    lines = [f"- {r['path']} -> table `{r['table']}`, fk `{r['fk']}` -> `{r['parentTable']}`.`id`" for r in rs]
+    lines += [f"- load children with withChildren(db, <parents>, {t}Children) from \"@/lib/{t}Children\" "
+              "(no JOIN, no inline spec; if the spec file does not exist yet, create it with normalize_write_lib)"
+              for t in top]
+    return "\n## Normalized fields used by this file (use child tables, not JSON)\n" + "\n".join(lines) + "\n"
 
 def rewrite_next():
     """Return the next unchecked api file with everything needed to rewrite it."""
@@ -803,7 +931,7 @@ def rewrite_next():
 - DB helper: {helper or "NOT FOUND"} (read it first to learn its exports: query/execute/pool)
 - Existing type files in {TYPES_DIR}/: {", ".join(types_files) or "none"}
 - Tables already in {SQL_NAME}: {", ".join(tables) or "none"}
-- Normalized tables (use exactly these): {_norm_lines(cfg)}
+{_norm_for_source(root, cfg, source)}
 
 ## Do these steps in order
 1. Remove every MongoDB/mongoose caller (imports, connect calls, models, ObjectId).
@@ -811,7 +939,17 @@ def rewrite_next():
 {type_rule}
 4. Rewrite each data query as MySQL with parameterised `?` placeholders (never string concatenation).
    Keep the HTTP response shape unchanged (Rows that go into a JSON response or are returned to a component must be wrapped:
-   import {{toClient}} from "@/lib/mongoCompat"; NextResponse.json(toClient(rows)). Do not alias id AS _id.).
+   import {{toClient}} from "@/lib/mongoCompat"; NextResponse.json(toClient(<source variable>)). Do not alias id AS _id.).
+   Every SELECT result must be cast to its row type from {TYPES_DIR}/<file_name>. Keep the variable name the
+   source code already uses (jobs, order, product ...); do not rename it. Shape:
+     /** @typedef {{import("{alias}/<file_name>").JobRow}} JobRow */
+     const [jobRows] = await db.query("SELECT * FROM jobs WHERE `client` = ?", [client]);
+     const jobs = /** @type {{JobRow[]}} */ (jobRows);
+   One row (add LIMIT 1):
+     const [orderRows] = await db.query("SELECT * FROM orders WHERE `id` = ? LIMIT 1", [id]);
+     const order = /** @type {{OrderRow | undefined}} */ (orderRows[0]);
+   The raw rows variable gets a temporary name (<name>Rows); everything after uses the source's own name.
+   Column names in the SQL must be the property names of the type (read the type file first).
    Lines like /*__KEEP_n__*/ stand for protected markup. Copy each one unchanged, on its own line, in the same
    place. Never expand, edit or delete them, or rewrite_save will reject the file.
 5. Call rewrite_save(file="{rel}", content=<the COMPLETE rewritten file>).
@@ -875,6 +1013,9 @@ def rewrite_save(file, content):
         return "ERROR: content is empty"
     if "..." in content and re.search(r"//\s*\.\.\.|/\*\s*\.\.\.", content):
         return "ERROR: content contains a '...' placeholder. Send the COMPLETE file."
+    ce = _cast_errors(content, rel.endswith((".ts", ".tsx")))
+    if ce:
+        return "ERROR: not saved.\n- " + "\n- ".join(ce) + "\nFix and save again."
 
     backup = root / BACKUP_DIR / rel
     if not backup.exists() and target.is_file():

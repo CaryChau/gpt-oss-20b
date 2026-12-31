@@ -23,3 +23,14 @@ Rules:
 - If a part fails validation, fix it and send it again.
 - Each part is a short mechanical translation. Never answer with prose: every turn ends with a tool call.
 - There is no time limit and no length limit. Never call rewrite_done before the file has been saved.
+- Every SELECT result is cast to its row type. Keep the variable name the source code already uses; the raw
+  rows get a temporary name (<name>Rows) and the cast value takes the source's name:
+    /** @typedef {import("@/types/job").JobRow} JobRow */
+    const [jobRows] = await db.query("SELECT * FROM jobs WHERE `client` = ?", [client]);
+    const jobs = /** @type {JobRow[]} */ (jobRows);
+  One row (add LIMIT 1): const order = /** @type {OrderRow | undefined} */ (orderRows[0]);
+- Column names in SQL must be the property names of the row type (createdAt, not created_at). Read the type file
+  before writing queries, and write the type file BEFORE the query code.
+- Rows returned in JSON or to a component go through toClient(<source variable>) from "@/lib/mongoCompat".
+- If the task has a "Normalized fields" section, use those child tables exactly as listed; never keep those
+  fields in a JSON column.
