@@ -10,7 +10,7 @@ State in the project root:
   convert_notes.md       assumptions reported by the model (one section per file)
 
 Setup (human, once):
-  python -m gpt_oss.tools.convert_loop_tool init --root D:\\proj --folders src/app src/components src/lib --exclude src/app/api
+  python -m gpt_oss.tools.convert_loop_tool init --root D:\\eshopadmin2024 --folders "src/app/(root)" "src/components" "src/lib" --exclude src/app/api
 Tools for the LLM: convert_next, convert_save, convert_create, convert_done, convert_status.
 Root: env CONVERT_ROOT, or the nearest parent of cwd that has .convert_config.json.
 """

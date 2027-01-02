@@ -36,3 +36,5 @@ Rules:
 - Rows returned in JSON or to a component go through toClient(<source variable>) from "@/lib/mongoCompat".
 - If the task has a "Normalized fields" section, use those child tables exactly as listed; never keep those
   fields in a JSON column.
+- For every primary table you create, add an import spec with rewrite_append_import (children for normalized
+  arrays, plain names for JSON columns). Never write import_mongo.py yourself.

@@ -197,6 +197,24 @@ def _rewrite_profile() -> Profile:
         "Save the shared child spec (array of field/table/fk/children) once in src/lib. Never overwrites.",
         {"name": _s("e.g. productsChildren"), "content": _s("File content: exports the spec array.")},
         ["name", "content"]),
+        ToolDescription.new(
+            "rewrite_append_import",
+            "Add or replace the MongoDB->MySQL import spec of ONE collection. The tool validates the columns "
+            "against mysql.sql and regenerates import_mongo.py. Parents first, normalized arrays as children.",
+            parameters={"type": "object", "required": ["collection", "table", "columns"], "properties": {
+                "collection": {"type": "string", "description": "Mongo collection, e.g. products"},
+                "table": {"type": "string", "description": "Primary MySQL table"},
+                "columns": {"description": "List of column names, or object column -> mongo field path "
+                                           "(dotted, e.g. name.english). Do not list id."},
+                "children": {"type": "array", "description": "Normalized arrays: objects with field, table, fk, "
+                                                              "columns (paths relative to the sub-document), children.",
+                             "items": {"type": "object"}},
+                "file": {"type": "string", "description": "Default <collection>.jsonl"},
+                "replace": {"type": "boolean", "description": "Replace an existing spec"}}}),
+        _tool("rewrite_import_context",
+              "Show the Mongo schema file and CREATE TABLE blocks (including child tables) for one collection.",
+              {"collection": _s("Mongo collection name"), "table": _s("Primary table if not the snake_case name")},
+              ["collection"]),
     ]
     handlers = {**rw.REWRITE_TOOLS,
             "normalize_write_lib": rw.NORMALIZE_TOOLS["normalize_write_lib"]}
